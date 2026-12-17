@@ -19,6 +19,18 @@ pub struct HotkeySpec {
 }
 
 impl HotkeySpec {
+    pub const DISABLED: Self = Self {
+        ctrl: false,
+        alt: false,
+        shift: false,
+        win: false,
+        vk: 0,
+    };
+
+    pub fn is_enabled(&self) -> bool {
+        self.vk != 0
+    }
+
     pub fn win32_mods(&self) -> u32 {
         let mut m = MOD_NOREPEAT;
         if self.ctrl {
@@ -37,6 +49,9 @@ impl HotkeySpec {
     }
 
     pub fn label(&self) -> String {
+        if !self.is_enabled() {
+            return "Выкл".into();
+        }
         let mut parts: Vec<&str> = Vec::new();
         if self.win {
             parts.push("Win");
@@ -61,28 +76,39 @@ impl HotkeySpec {
 
 pub fn vk_name(vk: u32) -> String {
     match vk {
-        0x2C => "PrintScreen".into(),
-        0xDD => "]".into(),
-        0xDB => "[".into(),
-        0xDC => "\\".into(),
-        0xBA => ";".into(),
-        0xDE => "'".into(),
-        0xBC => ",".into(),
-        0xBE => ".".into(),
-        0xBF => "/".into(),
-        0xBD => "-".into(),
-        0xBB => "=".into(),
-        0xC0 => "`".into(),
+        0 => "Выкл".into(),
+        0x09 => "Tab".into(),
+        0x13 => "Pause".into(),
+        0x14 => "CapsLock".into(),
         0x20 => "Space".into(),
-        0x2D => "Insert".into(),
-        0x2E => "Delete".into(),
-        0x24 => "Home".into(),
-        0x23 => "End".into(),
         0x21 => "PgUp".into(),
         0x22 => "PgDn".into(),
+        0x23 => "End".into(),
+        0x24 => "Home".into(),
+        0x2C => "PrintScreen".into(),
+        0x2D => "Insert".into(),
+        0x2E => "Delete".into(),
         0x30..=0x39 => ((vk as u8) as char).to_string(),
         0x41..=0x5A => ((vk as u8) as char).to_string(),
-        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        0x60..=0x69 => format!("Num{}", vk - 0x60),
+        0x6A => "Num*".into(),
+        0x6B => "Num+".into(),
+        0x6D => "Num-".into(),
+        0x6E => "Num.".into(),
+        0x6F => "Num/".into(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x91 => "ScrollLock".into(),
+        0xBA => ";".into(),
+        0xBB => "=".into(),
+        0xBC => ",".into(),
+        0xBD => "-".into(),
+        0xBE => ".".into(),
+        0xBF => "/".into(),
+        0xC0 => "`".into(),
+        0xDB => "[".into(),
+        0xDC => "\\".into(),
+        0xDD => "]".into(),
+        0xDE => "'".into(),
         _ => format!("0x{vk:02X}"),
     }
 }
@@ -104,6 +130,10 @@ pub struct AppConfig {
     pub save_png: bool,
     pub screenshots_dir: String,
     pub notifications: bool,
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_tag: String,
     pub hk_replay: HotkeySpec,
     pub hk_region: HotkeySpec,
     pub hk_monitor: HotkeySpec,
@@ -125,6 +155,8 @@ impl Default for AppConfig {
             save_png: true,
             screenshots_dir: default_screenshots_dir().to_string_lossy().into_owned(),
             notifications: true,
+            check_updates: true,
+            skipped_update_tag: String::new(),
             hk_replay: HotkeySpec {
                 ctrl: true,
                 alt: false,
@@ -234,6 +266,10 @@ impl AppConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 pub fn default_clips_dir() -> PathBuf {
     env::var_os("USERPROFILE")
         .map(|p| PathBuf::from(p).join("Videos").join("Clips"))
@@ -266,5 +302,10 @@ mod tests {
         assert_eq!(cfg, parsed);
         assert_eq!(cfg.hk_replay.label(), "Ctrl+]");
         assert_eq!(cfg.hk_region.label(), "Win+Shift+S");
+        assert!(!HotkeySpec::DISABLED.is_enabled());
+        assert_eq!(HotkeySpec::DISABLED.label(), "Выкл");
+        assert_eq!(vk_name(0x60), "Num0");
+        assert_eq!(vk_name(0x7C), "F13");
+        assert!(cfg.check_updates);
     }
 }

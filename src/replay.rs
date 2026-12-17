@@ -476,6 +476,7 @@ impl Drop for ProcessJob {
 pub struct ReplayStatus {
     pub running: bool,
     pub saving: bool,
+    pub privacy_paused: bool,
     pub seconds: usize,
     pub max_seconds: usize,
     pub bytes: usize,
@@ -488,6 +489,7 @@ pub struct ReplayEngine {
     params: ReplayParams,
     ring: Arc<Mutex<Mp4RingBuffer>>,
     privacy_target: Arc<Mutex<String>>,
+    privacy_paused: Arc<AtomicBool>,
     encoder_label: Arc<Mutex<String>>,
     last_error: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
@@ -508,6 +510,7 @@ impl ReplayEngine {
             params,
             ring: Arc::new(Mutex::new(Mp4RingBuffer::new(max_frags, MAX_BUFFER_BYTES))),
             privacy_target,
+            privacy_paused: Arc::new(AtomicBool::new(false)),
             encoder_label: Arc::new(Mutex::new(hw.encoder.short_label().to_string())),
             last_error: Arc::new(Mutex::new(None)),
             stop: Arc::new(AtomicBool::new(true)),
@@ -543,6 +546,7 @@ impl ReplayEngine {
         ReplayStatus {
             running: self.is_running(),
             saving: self.saving.load(Ordering::Relaxed),
+            privacy_paused: self.privacy_paused.load(Ordering::Relaxed),
             seconds: seconds.min(self.params.buffer_secs as usize),
             max_seconds: self.params.buffer_secs as usize,
             bytes,
@@ -563,6 +567,9 @@ impl ReplayEngine {
         self.params = next;
         if let Ok(mut pt) = self.privacy_target.lock() {
             *pt = self.params.privacy_target_exe.clone();
+        }
+        if self.params.privacy_target_exe.trim().is_empty() {
+            self.privacy_paused.store(false, Ordering::Relaxed);
         }
         if let Ok(mut r) = self.ring.lock() {
             r.set_max_fragments(self.params.max_fragments());
@@ -592,6 +599,7 @@ impl ReplayEngine {
 
         let ring = self.ring.clone();
         let privacy_target = self.privacy_target.clone();
+        let privacy_paused = self.privacy_paused.clone();
         let encoder_label = self.encoder_label.clone();
         let last_error = self.last_error.clone();
         let stop = self.stop.clone();
@@ -606,6 +614,7 @@ impl ReplayEngine {
                 params,
                 ring,
                 privacy_target,
+                privacy_paused,
                 encoder_label,
                 last_error,
                 stop,
@@ -619,6 +628,7 @@ impl ReplayEngine {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.privacy_paused.store(false, Ordering::Relaxed);
         if let Ok(mut guard) = self.active_child.lock() {
             if let Some(child) = guard.as_mut() {
                 let _ = child.kill();
@@ -734,6 +744,7 @@ fn supervisor_loop(
     params: ReplayParams,
     ring: Arc<Mutex<Mp4RingBuffer>>,
     privacy_target: Arc<Mutex<String>>,
+    privacy_paused_flag: Arc<AtomicBool>,
     encoder_label: Arc<Mutex<String>>,
     last_error: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
@@ -746,6 +757,7 @@ fn supervisor_loop(
     let mut force_hwdownload = false;
     let mut force_x264 = false;
     let mut quick_failures: u32 = 0;
+    let mut transient_streak: u32 = 0;
 
     while !stop.load(Ordering::Relaxed) {
         attempt += 1;
@@ -848,27 +860,34 @@ fn supervisor_loop(
         let mut splitter = BoxSplitter::new();
         let mut chunk = vec![0u8; 64 * 1024];
         let mut got_fragment = false;
+        let mut drop_current_frag = false;
         let mut skipped_during_pause = false;
         let mut privacy_cache = PrivacyCache::new();
         loop {
             match stdout.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let paused = privacy_cache.is_paused(&privacy_target);
                     let parse_res = splitter.feed(&chunk[..n], |kind, data| {
                         if &kind == b"mdat" && !got_fragment {
                             got_fragment = true;
                             quick_failures = 0;
+                            transient_streak = 0;
                             if let Ok(mut e) = last_error.lock() {
                                 *e = None;
                             }
                         }
-                        if paused && (&kind == b"moof" || &kind == b"mdat") {
-                            skipped_during_pause = true;
+                        if &kind == b"moof" {
+                            drop_current_frag = privacy_cache.is_paused(&privacy_target);
+                            privacy_paused_flag.store(drop_current_frag, Ordering::Relaxed);
+                            if drop_current_frag {
+                                skipped_during_pause = true;
+                                return;
+                            }
+                        } else if &kind == b"mdat" && drop_current_frag {
                             return;
                         }
                         if let Ok(mut r) = ring.lock() {
-                            if skipped_during_pause && (&kind == b"moof" || &kind == b"mdat") {
+                            if skipped_during_pause && &kind == b"moof" {
                                 r.split_segment();
                                 skipped_during_pause = false;
                             }
@@ -917,10 +936,12 @@ fn supervisor_loop(
         if lower.contains("access denied") || lower.contains("80070005") {
             // Lock screen (Win+L) or UAC prompt: keep existing RAM segments intact and retry quietly.
             sleep_interruptible(&stop, Duration::from_millis(1500));
-        } else if is_dxgi_transient {
+        } else if is_dxgi_transient && transient_streak < 10 {
             // Alt+Tab / fullscreen mode switch before first fragment: retry quickly without degrading encoder.
+            transient_streak += 1;
             sleep_interruptible(&stop, Duration::from_millis(200));
         } else if !got_fragment && started_at.elapsed() < Duration::from_secs(5) {
+            transient_streak = 0;
             quick_failures += 1;
             if !force_hwdownload && quick_failures == 1 {
                 force_hwdownload = true;

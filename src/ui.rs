@@ -13,7 +13,8 @@ use mono_core::theme::{
     clear_color, configure_fonts_and_style, handle_frameless_resize, BAR_EMPTY, BG_CANVAS,
     BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use mono_core::widgets::{mini_tag, mono_card, toast_overlay};
+use mono_core::updater::{open_url, UpdaterHandle};
+use mono_core::widgets::{mini_tag, mono_card, toast_overlay, update_badge_button};
 use mono_core::win::{
     apply_dwm_style, get_foreground_hwnd, hide_hwnd, is_autostart_enabled, is_window_visible,
     park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_autostart,
@@ -21,8 +22,8 @@ use mono_core::win::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
-    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 
 use crate::config::{AppConfig, HotkeySpec};
@@ -49,6 +50,7 @@ enum RebindTarget {
 pub struct MonocapApp {
     core: Arc<AppCore>,
     _guard: Arc<SingleInstanceGuard>,
+    updater: UpdaterHandle,
     hwnd: isize,
     tab: Tab,
     draft: AppConfig,
@@ -128,9 +130,28 @@ impl MonocapApp {
         let displays = probe_hardware().displays;
         let autostart = is_autostart_enabled(AUTOSTART_NAME);
 
+        let updater = {
+            let c_en = core.clone();
+            let c_stop = core.clone();
+            let c_vis = core.clone();
+            let ctx_u = cc.egui_ctx.clone();
+            UpdaterHandle::spawn(
+                "panicattack123123/monocap",
+                env!("CARGO_PKG_VERSION"),
+                move || c_en.config.lock().map(|s| s.check_updates).unwrap_or(true),
+                move || c_stop.stop.load(Ordering::Relaxed),
+                move || {
+                    if c_vis.visible.load(Ordering::Relaxed) {
+                        ctx_u.request_repaint();
+                    }
+                },
+            )
+        };
+
         Self {
             core,
             _guard: guard,
+            updater,
             hwnd,
             tab: Tab::Overview,
             draft,
@@ -169,7 +190,7 @@ impl MonocapApp {
             self.was_visible = false;
             self.pending_reveal = false;
             self.repaint_burst = 0;
-            self.rebinding = None;
+            self.cancel_rebind();
             hide_hwnd(self.hwnd);
         }
     }
@@ -215,36 +236,60 @@ impl MonocapApp {
         self.core.apply_config(self.draft.clone());
     }
 
+    fn cancel_rebind(&mut self) {
+        if self.rebinding.take().is_some() {
+            self.core.set_hotkeys_suspended(false);
+        }
+    }
+
+    fn assign_hotkey(&mut self, target: RebindTarget, spec: HotkeySpec) {
+        match target {
+            RebindTarget::Replay => self.draft.hk_replay = spec,
+            RebindTarget::Region => self.draft.hk_region = spec,
+            RebindTarget::Monitor => self.draft.hk_monitor = spec,
+            RebindTarget::Window => self.draft.hk_window = spec,
+        }
+    }
+
     fn handle_rebind_input(&mut self, ctx: &egui::Context) {
         let Some(target) = self.rebinding else {
             return;
         };
-        ctx.request_repaint_after(Duration::from_millis(50));
-
         ctx.request_repaint_after(Duration::from_millis(16));
 
         let mut newly_pressed: Option<u32> = None;
         let mut esc_pressed = false;
+        let mut back_pressed = false;
         unsafe {
-            for vk in 0x20usize..=0xDFusize {
+            for vk in 0x08usize..=0xDFusize {
                 let down = (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0;
                 let prev = self.rebind_prev_down[vk];
                 self.rebind_prev_down[vk] = down;
-                if down && !prev && is_bindable_vk(vk as u32) && newly_pressed.is_none() {
+                if !down || prev {
+                    continue;
+                }
+                if vk == VK_ESCAPE as usize {
+                    esc_pressed = true;
+                } else if vk == VK_BACK as usize {
+                    back_pressed = true;
+                } else if is_bindable_vk(vk as u32) && newly_pressed.is_none() {
                     newly_pressed = Some(vk as u32);
                 }
-            }
-            let esc_down = (GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000) != 0;
-            let esc_prev = self.rebind_prev_down[VK_ESCAPE as usize];
-            self.rebind_prev_down[VK_ESCAPE as usize] = esc_down;
-            if esc_down && !esc_prev {
-                esc_pressed = true;
             }
         }
 
         if esc_pressed {
+            self.cancel_rebind();
+            return;
+        }
+
+        if back_pressed {
+            self.assign_hotkey(target, HotkeySpec::DISABLED);
             self.rebinding = None;
             self.core.hotkeys_paused.store(false, Ordering::Relaxed);
+            self.commit_draft();
+            self.core.post_reload_hotkeys();
+            self.show_toast("Хоткей отключён");
             return;
         }
 
@@ -252,16 +297,7 @@ impl MonocapApp {
             return;
         };
 
-        let (ctrl, alt, shift, win) = unsafe {
-            let down = |k: u16| (GetAsyncKeyState(k as i32) as u16 & 0x8000) != 0;
-            (
-                down(VK_CONTROL) || down(VK_LCONTROL) || down(VK_RCONTROL),
-                down(VK_MENU) || down(VK_LMENU) || down(VK_RMENU),
-                down(VK_SHIFT) || down(VK_LSHIFT) || down(VK_RSHIFT),
-                down(VK_LWIN) || down(VK_RWIN),
-            )
-        };
-
+        let (ctrl, alt, shift, win) = held_modifiers();
         let spec = HotkeySpec {
             ctrl,
             alt,
@@ -269,15 +305,27 @@ impl MonocapApp {
             win,
             vk,
         };
-        match target {
-            RebindTarget::Replay => self.draft.hk_replay = spec,
-            RebindTarget::Region => self.draft.hk_region = spec,
-            RebindTarget::Monitor => self.draft.hk_monitor = spec,
-            RebindTarget::Window => self.draft.hk_window = spec,
+
+        let dup = [
+            (RebindTarget::Replay, self.draft.hk_replay),
+            (RebindTarget::Region, self.draft.hk_region),
+            (RebindTarget::Monitor, self.draft.hk_monitor),
+            (RebindTarget::Window, self.draft.hk_window),
+        ]
+        .iter()
+        .any(|(t, s)| *t != target && s.is_enabled() && *s == spec);
+
+        if dup {
+            self.show_toast(format!("{} уже занят другим действием", spec.label()));
+            self.cancel_rebind();
+            return;
         }
+
+        self.assign_hotkey(target, spec);
         self.rebinding = None;
         self.core.hotkeys_paused.store(false, Ordering::Relaxed);
         self.commit_draft();
+        self.core.post_reload_hotkeys();
         self.show_toast(format!("Назначено: {}", spec.label()));
     }
 
@@ -344,6 +392,16 @@ impl MonocapApp {
                         }
                     }
 
+                    if let Some(info) = self.updater.snapshot().info {
+                        update_badge_button(
+                            ui,
+                            &info,
+                            &self.draft.skipped_update_tag,
+                            "Доступна новая версия на GitHub",
+                            24.0,
+                        );
+                    }
+
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(
@@ -384,7 +442,7 @@ impl MonocapApp {
                                 .clicked()
                             {
                                 self.tab = t;
-                                self.rebinding = None;
+                                self.cancel_rebind();
                                 if t == Tab::Settings {
                                     self.displays = probe_hardware().displays;
                                 }
@@ -436,7 +494,15 @@ impl MonocapApp {
             } else if st.saving {
                 "Сохранение отката…".to_string()
             } else if st.running {
-                if st.seconds > 0 {
+                if st.privacy_paused {
+                    format!(
+                        "Пауза (вне {})  ·  {} / {} с  ·  {:.0} МБ",
+                        cfg.privacy_target_exe.trim(),
+                        st.seconds,
+                        st.max_seconds,
+                        mb
+                    )
+                } else if st.seconds > 0 {
                     format!("Буфер в RAM: {} / {} с  ·  {:.0} МБ", st.seconds, st.max_seconds, mb)
                 } else {
                     "Запуск захвата экрана…".to_string()
@@ -886,8 +952,7 @@ impl MonocapApp {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(secondary_btn("Сбросить", 20.0)).clicked() {
                         self.draft.reset_hotkeys();
-                        self.rebinding = None;
-                        self.core.hotkeys_paused.store(false, Ordering::Relaxed);
+                        self.cancel_rebind();
                         changed = true;
                     }
                 });
@@ -895,19 +960,40 @@ impl MonocapApp {
             ui.add_space(6.0);
 
             let hk_rows = [
-                ("Сохранить откат", RebindTarget::Replay, self.draft.hk_replay.label()),
-                ("Скрин области", RebindTarget::Region, self.draft.hk_region.label()),
-                ("Скрин монитора", RebindTarget::Monitor, self.draft.hk_monitor.label()),
-                ("Скрин окна", RebindTarget::Window, self.draft.hk_window.label()),
+                ("Сохранить откат", RebindTarget::Replay, self.draft.hk_replay),
+                ("Скрин области", RebindTarget::Region, self.draft.hk_region),
+                ("Скрин монитора", RebindTarget::Monitor, self.draft.hk_monitor),
+                ("Скрин окна", RebindTarget::Window, self.draft.hk_window),
             ];
-            for (name, target, label) in hk_rows {
+            for (name, target, spec) in hk_rows {
                 let waiting = self.rebinding == Some(target);
+                let label = spec.label();
                 setting_row(ui, name, |ui| {
-                    let text = if waiting { "Нажми клавишу… (Esc)" } else { &label };
-                    if choice_pill(ui, text, waiting) {
+                    if spec.is_enabled() && !waiting {
+                        if ui
+                            .add(secondary_btn("×", 24.0))
+                            .on_hover_text("Отключить хоткей")
+                            .clicked()
+                        {
+                            self.assign_hotkey(target, HotkeySpec::DISABLED);
+                            changed = true;
+                        }
+                    }
+                    let text = if waiting {
+                        let mods = held_modifiers_label();
+                        if mods.is_empty() {
+                            "Нажми клавишу… (Backspace — выкл)".to_string()
+                        } else {
+                            format!("{mods}+…")
+                        }
+                    } else {
+                        label
+                    };
+                    let resp = choice_pill_resp(ui, &text, waiting)
+                        .on_hover_text("Кликни для переназначения · Backspace — выкл · Esc — отмена");
+                    if resp.clicked() {
                         if waiting {
-                            self.rebinding = None;
-                            self.core.hotkeys_paused.store(false, Ordering::Relaxed);
+                            self.cancel_rebind();
                         } else {
                             unsafe {
                                 for vk in 0..256usize {
@@ -916,7 +1002,7 @@ impl MonocapApp {
                                 }
                             }
                             self.rebinding = Some(target);
-                            self.core.hotkeys_paused.store(true, Ordering::Relaxed);
+                            self.core.set_hotkeys_suspended(true);
                         }
                     }
                 });
@@ -971,6 +1057,71 @@ impl MonocapApp {
             {
                 changed = true;
             }
+
+            if ui
+                .checkbox(
+                    &mut self.draft.check_updates,
+                    RichText::new("Проверять обновления (GitHub Releases)")
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .color(TEXT_PRIMARY),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+
+            let upd = self.updater.snapshot();
+            ui.add_space(4.0);
+            Frame::none()
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(Margin::symmetric(10.0, 7.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let status_line = if upd.checking {
+                            format!("v{} · Проверка…", env!("CARGO_PKG_VERSION"))
+                        } else if let Some(ref info) = upd.info {
+                            if info.is_newer {
+                                format!("v{} → Доступна {}", env!("CARGO_PKG_VERSION"), info.latest_tag)
+                            } else {
+                                format!("v{} · Актуальная версия", env!("CARGO_PKG_VERSION"))
+                            }
+                        } else if let Some(ref err) = upd.last_error {
+                            let short: String = err.chars().take(28).collect();
+                            format!("v{} · {short}", env!("CARGO_PKG_VERSION"))
+                        } else {
+                            format!("v{}", env!("CARGO_PKG_VERSION"))
+                        };
+                        ui.label(
+                            RichText::new(status_line)
+                                .font(FontId::new(11.0, FontFamily::Monospace))
+                                .color(TEXT_SECONDARY),
+                        );
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(!upd.checking, secondary_btn("Проверить", 22.0))
+                                .clicked()
+                            {
+                                self.updater.check_now();
+                            }
+                            if let Some(ref info) = upd.info {
+                                if info.is_newer {
+                                    if info.latest_tag != self.draft.skipped_update_tag
+                                        && ui.add(secondary_btn("Скрыть", 22.0)).clicked()
+                                    {
+                                        self.draft.skipped_update_tag = info.latest_tag.clone();
+                                        changed = true;
+                                    }
+                                    if choice_pill(ui, "Скачать", true) {
+                                        open_url(&info.release_url);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                });
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -1102,7 +1253,7 @@ fn setting_row(ui: &mut egui::Ui, label: &str, right: impl FnOnce(&mut egui::Ui)
     ui.add_space(4.0);
 }
 
-fn choice_pill(ui: &mut egui::Ui, text: &str, selected: bool) -> bool {
+fn choice_pill_resp(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
     let btn = egui::Button::new(
         RichText::new(text)
             .font(FontId::new(11.0, FontFamily::Monospace))
@@ -1115,7 +1266,41 @@ fn choice_pill(ui: &mut egui::Ui, text: &str, selected: bool) -> bool {
     ))
     .rounding(Rounding::same(6.0))
     .min_size(Vec2::new(0.0, 24.0));
-    ui.add(btn).clicked()
+    ui.add(btn)
+}
+
+fn choice_pill(ui: &mut egui::Ui, text: &str, selected: bool) -> bool {
+    choice_pill_resp(ui, text, selected).clicked()
+}
+
+fn held_modifiers() -> (bool, bool, bool, bool) {
+    unsafe {
+        let down = |k: u16| (GetAsyncKeyState(k as i32) as u16 & 0x8000) != 0;
+        (
+            down(VK_CONTROL) || down(VK_LCONTROL) || down(VK_RCONTROL),
+            down(VK_MENU) || down(VK_LMENU) || down(VK_RMENU),
+            down(VK_SHIFT) || down(VK_LSHIFT) || down(VK_RSHIFT),
+            down(VK_LWIN) || down(VK_RWIN),
+        )
+    }
+}
+
+fn held_modifiers_label() -> String {
+    let (ctrl, alt, shift, win) = held_modifiers();
+    let mut parts = Vec::new();
+    if win {
+        parts.push("Win");
+    }
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    parts.join("+")
 }
 
 fn secondary_btn(text: &str, h: f32) -> egui::Button<'_> {
@@ -1133,11 +1318,15 @@ fn secondary_btn(text: &str, h: f32) -> egui::Button<'_> {
 fn is_bindable_vk(vk: u32) -> bool {
     matches!(
         vk,
-        0x20..=0x24
+        0x09
+            | 0x13..=0x14
+            | 0x20..=0x24
             | 0x2C..=0x2E
             | 0x30..=0x39
             | 0x41..=0x5A
-            | 0x70..=0x7B
+            | 0x60..=0x6B
+            | 0x6D..=0x87
+            | 0x91
             | 0xBA..=0xC0
             | 0xDB..=0xDF
     )

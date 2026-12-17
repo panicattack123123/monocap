@@ -41,6 +41,7 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_TOAST: u32 = WM_APP + 2;
 const WM_RELOAD_HOTKEYS: u32 = WM_APP + 3;
 const WM_UPDATE_ICON: u32 = WM_APP + 4;
+const WM_SUSPEND_HOTKEYS: u32 = WM_APP + 5;
 
 const HK_REPLAY: i32 = 1;
 const HK_REGION: i32 = 2;
@@ -163,6 +164,7 @@ impl AppCore {
                 ReplayStatus {
                     running: false,
                     saving: false,
+                    privacy_paused: false,
                     seconds: 0,
                     max_seconds: 90,
                     bytes: 0,
@@ -226,6 +228,21 @@ impl AppCore {
         let hwnd = self.tray_hwnd.load(Ordering::Relaxed) as HWND;
         if !hwnd.is_null() {
             unsafe { PostMessageW(hwnd, WM_RELOAD_HOTKEYS, 0, 0) };
+        }
+    }
+
+    /// Temporarily unregisters global hotkeys while the user is recording a new keybind
+    /// so `monocap`'s own bindings never intercept the keypress.
+    pub fn set_hotkeys_suspended(&self, suspended: bool) {
+        self.hotkeys_paused.store(suspended, Ordering::Relaxed);
+        let hwnd = self.tray_hwnd.load(Ordering::Relaxed) as HWND;
+        if !hwnd.is_null() {
+            let msg = if suspended {
+                WM_SUSPEND_HOTKEYS
+            } else {
+                WM_RELOAD_HOTKEYS
+            };
+            unsafe { PostMessageW(hwnd, msg, 0, 0) };
         }
     }
 
@@ -597,6 +614,9 @@ unsafe fn register_all_hotkeys(hwnd: HWND, core: &AppCore) -> Vec<String> {
     ];
     let mut busy = Vec::new();
     for (id, spec) in specs {
+        if !spec.is_enabled() {
+            continue;
+        }
         if RegisterHotKey(hwnd, id, spec.win32_mods(), spec.vk) == 0 {
             busy.push(spec.label());
         }
@@ -678,6 +698,9 @@ unsafe extern "system" fn tray_wndproc(
             0
         }
         WM_RELOAD_HOTKEYS => {
+            if st.core.hotkeys_paused.load(Ordering::Relaxed) {
+                return 0;
+            }
             let busy = register_all_hotkeys(hwnd, &st.core);
             if !busy.is_empty() {
                 st.core.push_ui(UiEvent::Toast(format!(
@@ -685,6 +708,10 @@ unsafe extern "system" fn tray_wndproc(
                     busy.join(", ")
                 )));
             }
+            0
+        }
+        WM_SUSPEND_HOTKEYS => {
+            unregister_all_hotkeys(hwnd);
             0
         }
         WM_UPDATE_ICON => {
@@ -745,13 +772,21 @@ unsafe fn show_context_menu(hwnd: HWND, core: &AppCore) {
         AppendMenuW(menu, flags, id, w.as_ptr());
     };
 
+    let with_hk = |name: &str, spec: crate::config::HotkeySpec| -> String {
+        if spec.is_enabled() {
+            format!("{name}\t{}", spec.label())
+        } else {
+            name.to_string()
+        }
+    };
+
     add(MF_STRING, CMD_OPEN_UI, "Открыть monocap");
     add(MF_STRING | MF_GRAYED, 0, &status_label);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     add(
         MF_STRING,
         CMD_SAVE_REPLAY,
-        &format!("Сохранить откат\t{}", cfg.hk_replay.label()),
+        &with_hk("Сохранить откат", cfg.hk_replay),
     );
     add(
         MF_STRING,
@@ -766,17 +801,17 @@ unsafe fn show_context_menu(hwnd: HWND, core: &AppCore) {
     add(
         MF_STRING,
         CMD_SHOT_REGION,
-        &format!("Скрин области\t{}", cfg.hk_region.label()),
+        &with_hk("Скрин области", cfg.hk_region),
     );
     add(
         MF_STRING,
         CMD_SHOT_MONITOR,
-        &format!("Скрин монитора\t{}", cfg.hk_monitor.label()),
+        &with_hk("Скрин монитора", cfg.hk_monitor),
     );
     add(
         MF_STRING,
         CMD_SHOT_WINDOW,
-        &format!("Скрин окна\t{}", cfg.hk_window.label()),
+        &with_hk("Скрин окна", cfg.hk_window),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     add(MF_STRING, CMD_OPEN_CLIPS, "Папка клипов");

@@ -246,7 +246,7 @@ impl MonocapApp {
                         self.draft.screenshots_dir = s;
                     }
                     self.commit_draft();
-                    self.show_toast("Папка обновлена");
+                    self.show_toast(self.draft.lang.pick("Папка обновлена", "Folder updated"));
                 }
                 UiEvent::Toast(msg) => self.show_toast(msg),
                 UiEvent::Quit => self.quit_app(ctx),
@@ -311,7 +311,7 @@ impl MonocapApp {
             self.core.hotkeys_paused.store(false, Ordering::Relaxed);
             self.commit_draft();
             self.core.post_reload_hotkeys();
-            self.show_toast("Хоткей отключён");
+            self.show_toast(self.draft.lang.pick("Хоткей отключён", "Hotkey disabled"));
             return;
         }
 
@@ -338,7 +338,11 @@ impl MonocapApp {
         .any(|(t, s)| *t != target && s.is_enabled() && *s == spec);
 
         if dup {
-            self.show_toast(format!("{} уже занят другим действием", spec.label()));
+            self.show_toast(format!(
+                "{} {}",
+                spec.label(),
+                self.draft.lang.pick("уже занят другим действием", "is already used by another action")
+            ));
             self.cancel_rebind();
             return;
         }
@@ -348,7 +352,11 @@ impl MonocapApp {
         self.core.hotkeys_paused.store(false, Ordering::Relaxed);
         self.commit_draft();
         self.core.post_reload_hotkeys();
-        self.show_toast(format!("Назначено: {}", spec.label()));
+        self.show_toast(format!(
+            "{}: {}",
+            self.draft.lang.pick("Назначено", "Bound"),
+            spec.label()
+        ));
     }
 
     fn render_top_bar(&mut self, ctx: &egui::Context, running: bool, secs: usize) {
@@ -406,7 +414,7 @@ impl MonocapApp {
                             .rounding(Rounding::same(6.0))
                             .min_size(Vec2::new(0.0, 24.0)),
                         )
-                        .on_hover_text("Вкл / выкл буфер отката")
+                        .on_hover_text(l.pick("Вкл / выкл буфер отката", "Toggle replay buffer"))
                         .clicked()
                     {
                         self.core.toggle_replay();
@@ -420,7 +428,7 @@ impl MonocapApp {
                             ui,
                             &info,
                             &self.draft.skipped_update_tag,
-                            "Доступна новая версия на GitHub",
+                            l.pick("Доступна новая версия на GitHub", "New version available on GitHub"),
                             24.0,
                         );
                     }
@@ -437,7 +445,7 @@ impl MonocapApp {
                                 .stroke(Stroke::NONE)
                                 .min_size(Vec2::splat(24.0)),
                             )
-                            .on_hover_text("Свернуть в трей")
+                            .on_hover_text(l.pick("Свернуть в трей", "Minimize to tray"))
                             .clicked()
                         {
                             self.set_visible(ctx, false);

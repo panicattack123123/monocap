@@ -265,12 +265,20 @@ impl AppCore {
         }
     }
 
+    pub fn lang(&self) -> crate::i18n::Lang {
+        self.config
+            .lock()
+            .map(|c| c.lang)
+            .unwrap_or_else(|_| crate::i18n::Lang::detect_system())
+    }
+
     pub fn download_ffmpeg_async(self: &Arc<Self>) {
         if let Ok(mut st) = self.ffmpeg_download_stage.lock() {
             if st.is_some() {
                 return;
             }
-            *st = Some("Подготовка к загрузке…".to_string());
+            let l = self.lang();
+            *st = Some(l.pick("Подготовка к загрузке…", "Preparing download…").to_string());
         } else {
             return;
         }
@@ -307,14 +315,24 @@ impl AppCore {
                     } else {
                         None
                     };
+                    let l = core.lang();
                     core.post_update_tray_icon();
                     if let Some(e) = start_err {
-                        core.notify("ffmpeg установлен, но буфер не стартовал", e);
+                        core.notify(
+                            l.pick("ffmpeg установлен, но буфер не стартовал", "ffmpeg installed, but buffer failed to start"),
+                            e,
+                        );
                     } else {
-                        core.notify("ffmpeg установлен", "Буфер отката готов к работе");
+                        core.notify(
+                            l.pick("ffmpeg установлен", "ffmpeg installed"),
+                            l.pick("Буфер отката готов к работе", "Replay buffer is ready"),
+                        );
                     }
                 }
-                Err(e) => core.notify("Ошибка загрузки ffmpeg", e),
+                Err(e) => core.notify(
+                    core.lang().pick("Ошибка загрузки ffmpeg", "ffmpeg download failed"),
+                    e,
+                ),
             }
         });
     }
@@ -340,7 +358,7 @@ impl AppCore {
                     Ok(()) => true,
                     Err(e) => {
                         drop(r);
-                        self.notify("Откат не запущен", e);
+                        self.notify(self.lang().pick("Откат не запущен", "Replay failed to start"), e);
                         return;
                     }
                 }
@@ -350,11 +368,12 @@ impl AppCore {
             cfg.replay_enabled = now_running;
             let _ = cfg.save();
         }
+        let l = self.lang();
         self.post_update_tray_icon();
         self.push_ui(UiEvent::Toast(if now_running {
-            "Буфер отката включён".into()
+            l.pick("Буфер отката включён", "Replay buffer ON").into()
         } else {
-            "Буфер отката остановлен".into()
+            l.pick("Буфер отката остановлен", "Replay buffer OFF").into()
         }));
     }
 
@@ -369,7 +388,11 @@ impl AppCore {
             Err(_) => return,
         };
         if let Err(e) = next.save() {
-            self.notify("Ошибка сохранения настроек", e);
+            self.notify(next.lang.pick("Ошибка сохранения настроек", "Failed to save settings"), e);
+        }
+
+        if prev.lang != next.lang {
+            self.post_update_tray_icon();
         }
 
         if prev.replay_pipeline_differs(&next) || prev.replay_enabled != next.replay_enabled {
@@ -387,7 +410,7 @@ impl AppCore {
                 None
             };
             if let Some(e) = err {
-                self.notify("Ошибка буфера", e);
+                self.notify(next.lang.pick("Ошибка буфера", "Buffer error"), e);
             }
             self.post_update_tray_icon();
         }
@@ -467,13 +490,14 @@ impl AppCore {
             let core_done = core.clone();
             let on_done = move |res: Result<screenshot::SavedShot, String>| match res {
                 Ok(shot) => {
+                    let l = core_done.lang();
                     let label = shot
                         .path
                         .as_ref()
                         .and_then(|p| p.file_name())
                         .and_then(|s| s.to_str())
                         .map(|s| s.to_string())
-                        .unwrap_or_else(|| "В буфере обмена".to_string());
+                        .unwrap_or_else(|| l.pick("В буфере обмена", "In clipboard").to_string());
                     let detail = format!("{}×{}", shot.width, shot.height);
                     core_done.push_recent(RecentItem {
                         is_clip: false,
@@ -482,9 +506,15 @@ impl AppCore {
                         time: Local::now().format("%H:%M").to_string(),
                         path: shot.path,
                     });
-                    core_done.notify(format!("Скрин скопирован ({detail})"), label);
+                    core_done.notify(
+                        format!("{} ({detail})", l.pick("Скрин скопирован", "Screenshot copied")),
+                        label,
+                    );
                 }
-                Err(e) => core_done.notify("Ошибка скриншота", e),
+                Err(e) => core_done.notify(
+                    core_done.lang().pick("Ошибка скриншота", "Screenshot failed"),
+                    e,
+                ),
             };
             match mode {
                 ShotMode::Region => screenshot::capture_region_async(dir, save_png, on_done),
@@ -594,17 +624,22 @@ pub fn spawn_tray_and_hotkeys(core: Arc<AppCore>) -> JoinHandle<()> {
         core.tray_hwnd.store(hwnd as isize, Ordering::Relaxed);
 
         let (_, status) = core.replay_status();
+        let l = core.lang();
         add_tray_icon(
             hwnd,
             if status.running { st.icon_on } else { st.icon_off },
-            "monocap — откаты и скриншоты",
+            l.pick("monocap — откаты и скриншоты", "monocap — replays & screenshots"),
         );
 
         let busy = register_all_hotkeys(hwnd, &core);
         if !busy.is_empty() {
             core.notify(
-                "Заняты хоткеи",
-                format!("{} (закрой ShareX/OBS или переназначь)", busy.join(", ")),
+                l.pick("Заняты хоткеи", "Busy hotkeys"),
+                format!(
+                    "{} ({})",
+                    busy.join(", "),
+                    l.pick("закрой ShareX/OBS или переназначь", "close ShareX/OBS or rebind")
+                ),
             );
         }
 
@@ -725,7 +760,8 @@ unsafe extern "system" fn tray_wndproc(
             let busy = register_all_hotkeys(hwnd, &st.core);
             if !busy.is_empty() {
                 st.core.push_ui(UiEvent::Toast(format!(
-                    "Хоткей занят: {}",
+                    "{}: {}",
+                    st.core.lang().pick("Хоткей занят", "Hotkey busy"),
                     busy.join(", ")
                 )));
             }
@@ -738,10 +774,11 @@ unsafe extern "system" fn tray_wndproc(
         WM_UPDATE_ICON => {
             let (_, status) = st.core.replay_status();
             let icon = if status.running { st.icon_on } else { st.icon_off };
+            let l = st.core.lang();
             let tip = if status.running {
-                "monocap — откат ВКЛ"
+                l.pick("monocap — откат ВКЛ", "monocap — replay ON")
             } else {
-                "monocap — откат ВЫКЛ"
+                l.pick("monocap — откат ВЫКЛ", "monocap — replay OFF")
             };
             update_tray_icon(hwnd, icon, tip);
             0

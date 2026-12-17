@@ -943,6 +943,7 @@ fn build_capture_command(
     }
 
     cmd.args([
+        "-fps_mode", "cfr",
         "-color_range", "tv",
         "-colorspace", "bt709",
         "-color_primaries", "bt709",

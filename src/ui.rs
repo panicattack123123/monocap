@@ -175,7 +175,11 @@ impl MonocapApp {
         self.force_quit = true;
         self.core.shutdown();
         self._guard.signal_waiter();
+        // Wait for Shell_NotifyIconW(NIM_DELETE), then exit directly so a hidden eframe/winit
+        // window can never linger and hold the single-instance mutex.
+        self.core.wait_tray_closed(Duration::from_millis(400));
         ctx.send_viewport_cmd(ViewportCommand::Close);
+        std::process::exit(0);
     }
 
     fn handle_events(&mut self, ctx: &egui::Context) {

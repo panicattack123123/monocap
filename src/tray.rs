@@ -238,6 +238,14 @@ impl AppCore {
         }
     }
 
+    /// Waits briefly for the tray thread to remove the notification icon before process exit.
+    pub fn wait_tray_closed(&self, max_wait: Duration) {
+        let deadline = std::time::Instant::now() + max_wait;
+        while self.tray_hwnd.load(Ordering::Relaxed) != 0 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     pub fn download_ffmpeg_async(self: &Arc<Self>) {
         if let Ok(mut st) = self.ffmpeg_download_stage.lock() {
             if st.is_some() {

@@ -1,0 +1,845 @@
+//! Shared runtime controller (`AppCore`) + native Win32 tray icon, silent notifications,
+//! and live-reloadable global hotkeys running on a dedicated Win32 message thread.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use chrono::Local;
+use mono_core::win::{to_wide, wake_hidden_hwnd};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
+use windows_sys::Win32::UI::Shell::{
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NOSOUND,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON,
+    ICONINFO, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NCCREATE,
+    WM_RBUTTONUP, WNDCLASSW,
+};
+
+use crate::config::AppConfig;
+use crate::replay::{ReplayEngine, ReplayParams, ReplayStatus};
+use crate::screenshot;
+
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_TOAST: u32 = WM_APP + 2;
+const WM_RELOAD_HOTKEYS: u32 = WM_APP + 3;
+const WM_UPDATE_ICON: u32 = WM_APP + 4;
+
+const HK_REPLAY: i32 = 1;
+const HK_REGION: i32 = 2;
+const HK_MONITOR: i32 = 3;
+const HK_WINDOW: i32 = 4;
+
+const CMD_OPEN_UI: usize = 100;
+const CMD_SAVE_REPLAY: usize = 101;
+const CMD_TOGGLE_REPLAY: usize = 102;
+const CMD_SHOT_REGION: usize = 103;
+const CMD_SHOT_MONITOR: usize = 104;
+const CMD_SHOT_WINDOW: usize = 105;
+const CMD_OPEN_CLIPS: usize = 106;
+const CMD_OPEN_SHOTS: usize = 107;
+const CMD_QUIT: usize = 108;
+
+#[derive(Clone, Copy)]
+pub enum ShotMode {
+    Region,
+    Monitor,
+    Window,
+}
+
+#[derive(Clone)]
+pub struct RecentItem {
+    pub is_clip: bool,
+    pub label: String,
+    pub detail: String,
+    pub time: String,
+    pub path: Option<PathBuf>,
+}
+
+pub enum UiEvent {
+    ToggleWindow,
+    ShowWindow,
+    HideWindow,
+    PickedDir { is_clips: bool, path: PathBuf },
+    Toast(String),
+    Quit,
+}
+
+pub struct AppCore {
+    pub config: Mutex<AppConfig>,
+    pub replay: Mutex<ReplayEngine>,
+    pub recent: Mutex<VecDeque<RecentItem>>,
+    pub busy_hotkeys: Mutex<Vec<String>>,
+    ui_events: Mutex<VecDeque<UiEvent>>,
+    egui_ctx: Mutex<Option<egui::Context>>,
+    pub visible: AtomicBool,
+    pub stop: AtomicBool,
+    pub main_hwnd: AtomicIsize,
+    tray_hwnd: AtomicIsize,
+}
+
+impl AppCore {
+    pub fn new(config: AppConfig, initial_visible: bool) -> Arc<Self> {
+        let mut engine = ReplayEngine::new(ReplayParams::from(&config));
+        let start_err = if config.replay_enabled {
+            engine.start().err()
+        } else {
+            None
+        };
+        let core = Arc::new(Self {
+            config: Mutex::new(config),
+            replay: Mutex::new(engine),
+            recent: Mutex::new(VecDeque::with_capacity(8)),
+            busy_hotkeys: Mutex::new(Vec::new()),
+            ui_events: Mutex::new(VecDeque::new()),
+            egui_ctx: Mutex::new(None),
+            visible: AtomicBool::new(initial_visible),
+            stop: AtomicBool::new(false),
+            main_hwnd: AtomicIsize::new(0),
+            tray_hwnd: AtomicIsize::new(0),
+        });
+        if let Some(err) = start_err {
+            core.push_ui(UiEvent::Toast(err));
+        }
+        core
+    }
+
+    pub fn bind_egui(&self, ctx: egui::Context, main_hwnd: isize) {
+        self.main_hwnd.store(main_hwnd, Ordering::Relaxed);
+        if let Ok(mut g) = self.egui_ctx.lock() {
+            *g = Some(ctx);
+        }
+    }
+
+    pub fn push_ui(&self, ev: UiEvent) {
+        if let Ok(mut q) = self.ui_events.lock() {
+            q.push_back(ev);
+        }
+        let hwnd = self.main_hwnd.load(Ordering::Relaxed);
+        if !self.visible.load(Ordering::Relaxed) {
+            wake_hidden_hwnd(hwnd);
+        }
+        if let Ok(g) = self.egui_ctx.lock() {
+            if let Some(ctx) = g.as_ref() {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    pub fn drain_ui(&self) -> Vec<UiEvent> {
+        self.ui_events
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn replay_status(&self) -> (bool, ReplayStatus) {
+        if let Ok(r) = self.replay.lock() {
+            (r.has_ffmpeg(), r.status())
+        } else {
+            (
+                false,
+                ReplayStatus {
+                    running: false,
+                    saving: false,
+                    seconds: 0,
+                    max_seconds: 90,
+                    bytes: 0,
+                    encoder_label: "HEVC".to_string(),
+                    last_error: None,
+                },
+            )
+        }
+    }
+
+    pub fn push_recent(&self, item: RecentItem) {
+        if let Ok(mut r) = self.recent.lock() {
+            r.push_front(item);
+            while r.len() > 6 {
+                r.pop_back();
+            }
+        }
+    }
+
+    pub fn notify(&self, title: impl Into<String>, body: impl Into<String>) {
+        let title = title.into();
+        let body = body.into();
+        let ui_msg = if body.is_empty() {
+            title.clone()
+        } else {
+            format!("{title} — {body}")
+        };
+        self.push_ui(UiEvent::Toast(ui_msg));
+
+        let show_sys = self
+            .config
+            .lock()
+            .map(|c| c.notifications)
+            .unwrap_or(true);
+        if show_sys && !self.visible.load(Ordering::Relaxed) {
+            self.post_tray_toast(title, body);
+        }
+    }
+
+    fn post_tray_toast(&self, title: String, body: String) {
+        let hwnd = self.tray_hwnd.load(Ordering::Relaxed) as HWND;
+        if hwnd.is_null() {
+            return;
+        }
+        let ptr = Box::into_raw(Box::new(ToastMsg { title, body })) as WPARAM;
+        unsafe {
+            if PostMessageW(hwnd, WM_TOAST, ptr, 0) == 0 {
+                let _ = Box::from_raw(ptr as *mut ToastMsg);
+            }
+        }
+    }
+
+    pub fn post_update_tray_icon(&self) {
+        let hwnd = self.tray_hwnd.load(Ordering::Relaxed) as HWND;
+        if !hwnd.is_null() {
+            unsafe { PostMessageW(hwnd, WM_UPDATE_ICON, 0, 0) };
+        }
+    }
+
+    pub fn post_reload_hotkeys(&self) {
+        let hwnd = self.tray_hwnd.load(Ordering::Relaxed) as HWND;
+        if !hwnd.is_null() {
+            unsafe { PostMessageW(hwnd, WM_RELOAD_HOTKEYS, 0, 0) };
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut r) = self.replay.lock() {
+            r.stop();
+        }
+        let hwnd = self.tray_hwnd.load(Ordering::Relaxed) as HWND;
+        if !hwnd.is_null() {
+            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+        }
+    }
+
+    pub fn toggle_replay(self: &Arc<Self>) {
+        let now_running = {
+            let Ok(mut r) = self.replay.lock() else {
+                return;
+            };
+            if r.is_running() {
+                r.stop();
+                false
+            } else {
+                match r.start() {
+                    Ok(()) => true,
+                    Err(e) => {
+                        drop(r);
+                        self.notify("Откат не запущен", e);
+                        return;
+                    }
+                }
+            }
+        };
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.replay_enabled = now_running;
+            let _ = cfg.save();
+        }
+        self.post_update_tray_icon();
+        self.push_ui(UiEvent::Toast(if now_running {
+            "Буфер отката включён".into()
+        } else {
+            "Буфер отката остановлен".into()
+        }));
+    }
+
+    pub fn apply_config(self: &Arc<Self>, mut next: AppConfig) {
+        next.sanitize();
+        let prev = match self.config.lock() {
+            Ok(mut g) => {
+                let old = g.clone();
+                *g = next.clone();
+                old
+            }
+            Err(_) => return,
+        };
+        if let Err(e) = next.save() {
+            self.notify("Ошибка сохранения настроек", e);
+        }
+
+        if prev.replay_pipeline_differs(&next) || prev.replay_enabled != next.replay_enabled {
+            let err = if let Ok(mut r) = self.replay.lock() {
+                if !next.replay_enabled {
+                    r.stop();
+                    None
+                } else if r.is_running() {
+                    r.reconfigure(ReplayParams::from(&next)).err()
+                } else {
+                    let _ = r.reconfigure(ReplayParams::from(&next));
+                    r.start().err()
+                }
+            } else {
+                None
+            };
+            if let Some(e) = err {
+                self.notify("Ошибка буфера", e);
+            }
+            self.post_update_tray_icon();
+        }
+
+        if prev.hotkeys_differ(&next) {
+            self.post_reload_hotkeys();
+        }
+    }
+
+    pub fn trigger_save_replay(self: &Arc<Self>) {
+        let clips_dir = self
+            .config
+            .lock()
+            .map(|c| c.clips_path())
+            .unwrap_or_else(|_| crate::config::default_clips_dir());
+
+        let core = self.clone();
+        let res = if let Ok(r) = self.replay.lock() {
+            r.save_async(clips_dir, move |done| match done {
+                Ok((path, secs, bytes)) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Replay.mp4")
+                        .to_string();
+                    let mb = bytes as f64 / (1024.0 * 1024.0);
+                    core.push_recent(RecentItem {
+                        is_clip: true,
+                        label: name.clone(),
+                        detail: format!("{secs}с · {mb:.1} МБ"),
+                        time: Local::now().format("%H:%M").to_string(),
+                        path: Some(path),
+                    });
+                    core.notify(format!("Откат сохранён ({secs}с, {mb:.1} МБ)"), name);
+                }
+                Err(e) => core.notify("Ошибка сохранения отката", e),
+            })
+        } else {
+            Err("Буфер недоступен".into())
+        };
+
+        if let Err(e) = res {
+            self.notify("Откат не готов", e);
+        }
+    }
+
+    pub fn trigger_shot(self: &Arc<Self>, mode: ShotMode, hide_ui_first: bool) {
+        let (dir, save_png) = self
+            .config
+            .lock()
+            .map(|c| (c.screenshots_path(), c.save_png))
+            .unwrap_or_else(|_| (crate::config::default_screenshots_dir(), true));
+
+        let core = self.clone();
+        let run = move || {
+            let core_done = core.clone();
+            let on_done = move |res: Result<screenshot::SavedShot, String>| match res {
+                Ok(shot) => {
+                    let label = shot
+                        .path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "В буфере обмена".to_string());
+                    let detail = format!("{}×{}", shot.width, shot.height);
+                    core_done.push_recent(RecentItem {
+                        is_clip: false,
+                        label: label.clone(),
+                        detail: detail.clone(),
+                        time: Local::now().format("%H:%M").to_string(),
+                        path: shot.path,
+                    });
+                    core_done.notify(format!("Скрин скопирован ({detail})"), label);
+                }
+                Err(e) => core_done.notify("Ошибка скриншота", e),
+            };
+            match mode {
+                ShotMode::Region => screenshot::capture_region_async(dir, save_png, on_done),
+                ShotMode::Monitor => {
+                    screenshot::capture_active_monitor_async(dir, save_png, on_done)
+                }
+                ShotMode::Window => screenshot::capture_active_window_async(dir, save_png, on_done),
+            }
+        };
+
+        if hide_ui_first && self.visible.load(Ordering::Relaxed) {
+            self.push_ui(UiEvent::HideWindow);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(160));
+                run();
+            });
+        } else {
+            run();
+        }
+    }
+}
+
+pub fn open_path(path: &Path) {
+    if path.extension().is_none() {
+        let _ = fs::create_dir_all(path);
+    }
+    let verb = to_wide("open");
+    let target = to_wide(&path.to_string_lossy());
+    unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+struct ToastMsg {
+    title: String,
+    body: String,
+}
+
+struct TrayHostState {
+    core: Arc<AppCore>,
+    icon_on: HICON,
+    icon_off: HICON,
+}
+
+impl Drop for TrayHostState {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.icon_on.is_null() {
+                DestroyIcon(self.icon_on);
+            }
+            if !self.icon_off.is_null() {
+                DestroyIcon(self.icon_off);
+            }
+        }
+    }
+}
+
+pub fn spawn_tray_and_hotkeys(core: Arc<AppCore>) -> JoinHandle<()> {
+    thread::spawn(move || unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(null());
+        let cls = to_wide("monocap_tray_host");
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(tray_wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: cls.as_ptr(),
+        };
+        RegisterClassW(&wc);
+
+        let mut st = Box::new(TrayHostState {
+            core: core.clone(),
+            icon_on: create_tray_icon(true),
+            icon_off: create_tray_icon(false),
+        });
+        let st_ptr: *mut TrayHostState = &mut *st;
+
+        let hwnd = CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            cls.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            hinst,
+            st_ptr as *const _,
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        core.tray_hwnd.store(hwnd as isize, Ordering::Relaxed);
+
+        let (_, status) = core.replay_status();
+        add_tray_icon(
+            hwnd,
+            if status.running { st.icon_on } else { st.icon_off },
+            "monocap — откаты и скриншоты",
+        );
+
+        let busy = register_all_hotkeys(hwnd, &core);
+        if !busy.is_empty() {
+            core.notify(
+                "Заняты хоткеи",
+                format!("{} (закрой ShareX/OBS или переназначь)", busy.join(", ")),
+            );
+        }
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        unregister_all_hotkeys(hwnd);
+        remove_tray_icon(hwnd);
+        core.tray_hwnd.store(0, Ordering::Relaxed);
+    })
+}
+
+unsafe fn register_all_hotkeys(hwnd: HWND, core: &AppCore) -> Vec<String> {
+    unregister_all_hotkeys(hwnd);
+    let cfg = core
+        .config
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or_default();
+    let specs = [
+        (HK_REPLAY, cfg.hk_replay),
+        (HK_REGION, cfg.hk_region),
+        (HK_MONITOR, cfg.hk_monitor),
+        (HK_WINDOW, cfg.hk_window),
+    ];
+    let mut busy = Vec::new();
+    for (id, spec) in specs {
+        if RegisterHotKey(hwnd, id, spec.win32_mods(), spec.vk) == 0 {
+            busy.push(spec.label());
+        }
+    }
+    if let Ok(mut g) = core.busy_hotkeys.lock() {
+        *g = busy.clone();
+    }
+    busy
+}
+
+unsafe fn unregister_all_hotkeys(hwnd: HWND) {
+    for id in [HK_REPLAY, HK_REGION, HK_MONITOR, HK_WINDOW] {
+        UnregisterHotKey(hwnd, id);
+    }
+}
+
+unsafe extern "system" fn tray_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let st_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayHostState;
+    if st_ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *st_ptr;
+
+    match msg {
+        WM_HOTKEY => {
+            match wparam as i32 {
+                HK_REPLAY => st.core.trigger_save_replay(),
+                HK_REGION => st.core.trigger_shot(ShotMode::Region, false),
+                HK_MONITOR => st.core.trigger_shot(ShotMode::Monitor, false),
+                HK_WINDOW => st.core.trigger_shot(ShotMode::Window, false),
+                _ => {}
+            }
+            0
+        }
+        WM_TRAY => {
+            let ev = (lparam & 0xFFFF) as u32;
+            if ev == WM_LBUTTONUP {
+                st.core.push_ui(UiEvent::ToggleWindow);
+            } else if ev == WM_RBUTTONUP {
+                show_context_menu(hwnd, &st.core);
+            }
+            0
+        }
+        WM_COMMAND => {
+            match wparam & 0xFFFF {
+                CMD_OPEN_UI => st.core.push_ui(UiEvent::ShowWindow),
+                CMD_SAVE_REPLAY => st.core.trigger_save_replay(),
+                CMD_TOGGLE_REPLAY => st.core.toggle_replay(),
+                CMD_SHOT_REGION => st.core.trigger_shot(ShotMode::Region, false),
+                CMD_SHOT_MONITOR => st.core.trigger_shot(ShotMode::Monitor, false),
+                CMD_SHOT_WINDOW => st.core.trigger_shot(ShotMode::Window, false),
+                CMD_OPEN_CLIPS => {
+                    if let Ok(c) = st.core.config.lock() {
+                        open_path(&c.clips_path());
+                    }
+                }
+                CMD_OPEN_SHOTS => {
+                    if let Ok(c) = st.core.config.lock() {
+                        open_path(&c.screenshots_path());
+                    }
+                }
+                CMD_QUIT => st.core.push_ui(UiEvent::Quit),
+                _ => {}
+            }
+            0
+        }
+        WM_RELOAD_HOTKEYS => {
+            let busy = register_all_hotkeys(hwnd, &st.core);
+            if !busy.is_empty() {
+                st.core.push_ui(UiEvent::Toast(format!(
+                    "Хоткей занят: {}",
+                    busy.join(", ")
+                )));
+            }
+            0
+        }
+        WM_UPDATE_ICON => {
+            let (_, status) = st.core.replay_status();
+            let icon = if status.running { st.icon_on } else { st.icon_off };
+            let tip = if status.running {
+                "monocap — откат ВКЛ"
+            } else {
+                "monocap — откат ВЫКЛ"
+            };
+            update_tray_icon(hwnd, icon, tip);
+            0
+        }
+        WM_TOAST => {
+            let boxed = Box::from_raw(wparam as *mut ToastMsg);
+            show_toast(hwnd, &boxed.title, &boxed.body);
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn show_context_menu(hwnd: HWND, core: &AppCore) {
+    let (has_ff, st) = core.replay_status();
+    let cfg = core
+        .config
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or_default();
+
+    let status_label = if !has_ff {
+        "Откат: нет ffmpeg.exe".to_string()
+    } else if st.running {
+        let mb = st.bytes as f64 / (1024.0 * 1024.0);
+        if st.seconds > 0 {
+            format!("Откат: ВКЛ ({}с / {mb:.0} МБ)", st.seconds)
+        } else {
+            "Откат: запуск…".to_string()
+        }
+    } else {
+        "Откат: ВЫКЛ".to_string()
+    };
+
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    let add = |flags: u32, id: usize, text: &str| {
+        let w = to_wide(text);
+        AppendMenuW(menu, flags, id, w.as_ptr());
+    };
+
+    add(MF_STRING, CMD_OPEN_UI, "Открыть monocap");
+    add(MF_STRING | MF_GRAYED, 0, &status_label);
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    add(
+        MF_STRING,
+        CMD_SAVE_REPLAY,
+        &format!("Сохранить откат\t{}", cfg.hk_replay.label()),
+    );
+    add(
+        MF_STRING,
+        CMD_TOGGLE_REPLAY,
+        if st.running {
+            "Остановить буфер"
+        } else {
+            "Запустить буфер"
+        },
+    );
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    add(
+        MF_STRING,
+        CMD_SHOT_REGION,
+        &format!("Скрин области\t{}", cfg.hk_region.label()),
+    );
+    add(
+        MF_STRING,
+        CMD_SHOT_MONITOR,
+        &format!("Скрин монитора\t{}", cfg.hk_monitor.label()),
+    );
+    add(
+        MF_STRING,
+        CMD_SHOT_WINDOW,
+        &format!("Скрин окна\t{}", cfg.hk_window.label()),
+    );
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    add(MF_STRING, CMD_OPEN_CLIPS, "Папка клипов");
+    add(MF_STRING, CMD_OPEN_SHOTS, "Папка скриншотов");
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    add(MF_STRING, CMD_QUIT, "Выход");
+
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, null());
+    DestroyMenu(menu);
+}
+
+unsafe fn add_tray_icon(hwnd: HWND, icon: HICON, tip: &str) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = icon;
+    write_wide_buf(&mut nid.szTip, tip);
+    Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+unsafe fn update_tray_icon(hwnd: HWND, icon: HICON, tip: &str) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_TIP;
+    nid.hIcon = icon;
+    write_wide_buf(&mut nid.szTip, tip);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+unsafe fn show_toast(hwnd: HWND, title: &str, body: &str) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_NOSOUND;
+    write_wide_buf(&mut nid.szInfoTitle, title);
+    write_wide_buf(&mut nid.szInfo, body);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+/// Generates a crisp 16x16 monochrome tray icon (white ring + center dot when recording).
+unsafe fn create_tray_icon(active: bool) -> HICON {
+    const N: i32 = 16;
+    let mut bmi: BITMAPINFO = std::mem::zeroed();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = N;
+    bmi.bmiHeader.biHeight = -N;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    let mut bits = null_mut();
+    let color_bmp = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    if color_bmp.is_null() || bits.is_null() {
+        return null_mut();
+    }
+
+    let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, (N * N * 4) as usize);
+    for y in 0..N {
+        for x in 0..N {
+            let dx = x as f32 - 7.5;
+            let dy = y as f32 - 7.5;
+            let r = (dx * dx + dy * dy).sqrt();
+            let idx = ((y * N + x) * 4) as usize;
+            let (b, g, red, a) = if (5.3..=7.2).contains(&r) {
+                if active { (245, 245, 245, 255) } else { (130, 130, 130, 255) }
+            } else if active && r <= 3.1 {
+                (255, 255, 255, 255)
+            } else {
+                (0, 0, 0, 0)
+            };
+            pixels[idx] = b;
+            pixels[idx + 1] = g;
+            pixels[idx + 2] = red;
+            pixels[idx + 3] = a;
+        }
+    }
+
+    let mask_bits = [0u8; 32];
+    let mask_bmp = CreateBitmap(N, N, 1, 1, mask_bits.as_ptr() as *const _);
+    let info = ICONINFO {
+        fIcon: 1,
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask_bmp,
+        hbmColor: color_bmp,
+    };
+    let icon = CreateIconIndirect(&info);
+    DeleteObject(color_bmp);
+    DeleteObject(mask_bmp);
+    icon
+}
+
+/// Generates a crisp 64x64 RGBA monochrome app icon for the eframe viewport.
+pub fn build_app_icon_rgba() -> Vec<u8> {
+    const N: usize = 64;
+    let mut out = vec![0u8; N * N * 4];
+    for y in 0..N {
+        for x in 0..N {
+            let dx = x as f32 - 31.5;
+            let dy = y as f32 - 31.5;
+            let r = (dx * dx + dy * dy).sqrt();
+            let idx = (y * N + x) * 4;
+            if (21.0..=27.5).contains(&r) || r <= 11.5 {
+                out[idx] = 250;
+                out[idx + 1] = 250;
+                out[idx + 2] = 250;
+                out[idx + 3] = 255;
+            } else if r < 30.5 {
+                out[idx] = 17;
+                out[idx + 1] = 17;
+                out[idx + 2] = 20;
+                out[idx + 3] = 255;
+            }
+        }
+    }
+    out
+}
+
+fn write_wide_buf(dst: &mut [u16], text: &str) {
+    dst.fill(0);
+    let max = dst.len().saturating_sub(1);
+    for (slot, ch) in dst.iter_mut().take(max).zip(text.encode_utf16()) {
+        *slot = ch;
+    }
+}

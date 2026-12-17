@@ -1,0 +1,1049 @@
+//! Compact Monochrome Glass UI (`mono-core`) with quick actions and persistent settings.
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Align, Color32, FontFamily, FontId, Frame, Key, Layout, Margin, RichText, Rounding, Sense,
+    Stroke, Vec2, ViewportCommand,
+};
+use mono_core::theme::{
+    clear_color, configure_fonts_and_style, handle_frameless_resize, BAR_EMPTY, BG_CANVAS,
+    BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
+use mono_core::widgets::{mini_tag, mono_card, toast_overlay};
+use mono_core::win::{
+    apply_dwm_style, get_foreground_hwnd, hide_hwnd, is_autostart_enabled, is_window_visible,
+    park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_autostart,
+    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, SingleInstanceGuard,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
+};
+
+use crate::config::{egui_key_to_vk, AppConfig, HotkeySpec};
+use crate::display::{pick_folder_dialog, probe_hardware, DisplayTarget};
+use crate::screenshot::copy_png_file_to_clipboard;
+use crate::tray::{open_path, spawn_tray_and_hotkeys, AppCore, ShotMode, UiEvent};
+
+const AUTOSTART_NAME: &str = "monocap";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Overview,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RebindTarget {
+    Replay,
+    Region,
+    Monitor,
+    Window,
+}
+
+pub struct MonocapApp {
+    core: Arc<AppCore>,
+    _guard: Arc<SingleInstanceGuard>,
+    hwnd: isize,
+    tab: Tab,
+    draft: AppConfig,
+    displays: Vec<DisplayTarget>,
+    autostart: bool,
+    rebinding: Option<RebindTarget>,
+    toast: Option<(String, Instant)>,
+
+    startup_stage: u8,
+    hide_after_first_frame: bool,
+    was_visible: bool,
+    pending_reveal: bool,
+    repaint_burst: u8,
+    force_quit: bool,
+}
+
+impl MonocapApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        core: Arc<AppCore>,
+        guard: SingleInstanceGuard,
+        start_minimized: bool,
+    ) -> Self {
+        configure_fonts_and_style(
+            &cc.egui_ctx,
+            include_bytes!("../assets/fonts/Inter-Regular.ttf"),
+            include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
+        );
+
+        let hwnd = cc
+            .window_handle()
+            .ok()
+            .and_then(|h| match h.as_raw() {
+                RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                _ => None,
+            })
+            .unwrap_or(0);
+
+        core.bind_egui(cc.egui_ctx.clone(), hwnd);
+
+        if start_minimized {
+            park_hwnd_offscreen(hwnd);
+        } else {
+            position_hwnd_on_cursor_monitor(hwnd);
+            apply_dwm_style(hwnd);
+        }
+
+        let _tray_thread = spawn_tray_and_hotkeys(core.clone());
+
+        let guard = Arc::new(guard);
+        {
+            let g_wait = guard.clone();
+            let c_wait = core.clone();
+            thread::spawn(move || {
+                while !c_wait.stop.load(Ordering::Relaxed) {
+                    if g_wait.wait_show_requested(500) && !c_wait.stop.load(Ordering::Relaxed) {
+                        c_wait.push_ui(UiEvent::ShowWindow);
+                    }
+                }
+            });
+        }
+
+        spawn_hidden_poll_guard(
+            hwnd,
+            {
+                let c = core.clone();
+                move || c.visible.load(Ordering::Relaxed)
+            },
+            {
+                let c = core.clone();
+                move || c.stop.load(Ordering::Relaxed)
+            },
+        );
+
+        let draft = core.config.lock().map(|c| c.clone()).unwrap_or_default();
+        let displays = probe_hardware().displays;
+        let autostart = is_autostart_enabled(AUTOSTART_NAME);
+
+        Self {
+            core,
+            _guard: guard,
+            hwnd,
+            tab: Tab::Overview,
+            draft,
+            displays,
+            autostart,
+            rebinding: None,
+            toast: None,
+            startup_stage: 0,
+            hide_after_first_frame: start_minimized,
+            was_visible: !start_minimized,
+            pending_reveal: false,
+            repaint_burst: 2,
+            force_quit: false,
+        }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn set_visible(&mut self, ctx: &egui::Context, show: bool) {
+        self.core.visible.store(show, Ordering::Relaxed);
+        if show {
+            if !self.was_visible {
+                self.was_visible = true;
+                self.pending_reveal = true;
+                ctx.request_repaint();
+            } else {
+                show_hwnd_on_cursor_monitor(self.hwnd, false);
+                apply_dwm_style(self.hwnd);
+                self.repaint_burst = 2;
+                ctx.request_repaint();
+            }
+        } else {
+            self.was_visible = false;
+            self.pending_reveal = false;
+            self.repaint_burst = 0;
+            self.rebinding = None;
+            hide_hwnd(self.hwnd);
+        }
+    }
+
+    fn quit_app(&mut self, ctx: &egui::Context) {
+        self.force_quit = true;
+        self.core.shutdown();
+        self._guard.signal_waiter();
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    fn handle_events(&mut self, ctx: &egui::Context) {
+        for ev in self.core.drain_ui() {
+            match ev {
+                UiEvent::ToggleWindow => {
+                    let open_and_focused =
+                        is_window_visible(self.hwnd) && get_foreground_hwnd() == self.hwnd;
+                    self.set_visible(ctx, !open_and_focused);
+                }
+                UiEvent::ShowWindow => self.set_visible(ctx, true),
+                UiEvent::HideWindow => self.set_visible(ctx, false),
+                UiEvent::PickedDir { is_clips, path } => {
+                    let s = path.to_string_lossy().into_owned();
+                    if is_clips {
+                        self.draft.clips_dir = s;
+                    } else {
+                        self.draft.screenshots_dir = s;
+                    }
+                    self.commit_draft();
+                    self.show_toast("Папка обновлена");
+                }
+                UiEvent::Toast(msg) => self.show_toast(msg),
+                UiEvent::Quit => self.quit_app(ctx),
+            }
+        }
+    }
+
+    fn commit_draft(&mut self) {
+        self.core.apply_config(self.draft.clone());
+    }
+
+    fn handle_rebind_input(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.rebinding else {
+            return;
+        };
+        ctx.request_repaint_after(Duration::from_millis(50));
+
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.rebinding = None;
+            return;
+        }
+
+        let pressed_vk = unsafe {
+            if (GetAsyncKeyState(VK_SNAPSHOT as i32) as u16 & 0x8000) != 0 {
+                Some(VK_SNAPSHOT as u32)
+            } else {
+                None
+            }
+        }
+        .or_else(|| {
+            ctx.input(|i| {
+                i.events.iter().find_map(|ev| match ev {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    } => egui_key_to_vk(*key),
+                    _ => None,
+                })
+            })
+        });
+
+        let Some(vk) = pressed_vk else {
+            return;
+        };
+
+        let (ctrl, alt, shift, win) = unsafe {
+            let down = |k: i32| (GetAsyncKeyState(k) as u16 & 0x8000) != 0;
+            (
+                down(VK_CONTROL as i32),
+                down(VK_MENU as i32),
+                down(VK_SHIFT as i32),
+                down(VK_LWIN as i32) || down(VK_RWIN as i32),
+            )
+        };
+
+        let spec = HotkeySpec {
+            ctrl,
+            alt,
+            shift,
+            win,
+            vk,
+        };
+        match target {
+            RebindTarget::Replay => self.draft.hk_replay = spec,
+            RebindTarget::Region => self.draft.hk_region = spec,
+            RebindTarget::Monitor => self.draft.hk_monitor = spec,
+            RebindTarget::Window => self.draft.hk_window = spec,
+        }
+        self.rebinding = None;
+        self.commit_draft();
+        self.show_toast(format!("Назначено: {}", spec.label()));
+    }
+
+    fn render_top_bar(&mut self, ctx: &egui::Context, running: bool, secs: usize) {
+        let dot_col = if running { TEXT_PRIMARY } else { TEXT_MUTED };
+
+        egui::TopBottomPanel::top("monocap_top")
+            .frame(
+                Frame::none()
+                    .fill(BG_CANVAS)
+                    .inner_margin(Margin::symmetric(16.0, 10.0))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let drag = ui
+                        .horizontal(|ui| {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                            ui.painter()
+                                .circle_filled(rect.center(), 4.0, dot_col);
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("monocap")
+                                    .font(FontId::new(15.0, FontFamily::Monospace))
+                                    .color(TEXT_PRIMARY)
+                                    .strong(),
+                            );
+                        })
+                        .response
+                        .interact(Sense::drag());
+                    if drag.drag_started() {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+
+                    ui.add_space(6.0);
+
+                    let pill = if running {
+                        format!("ON · {secs}с")
+                    } else {
+                        "OFF".to_string()
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(pill)
+                                    .font(FontId::new(10.5, FontFamily::Monospace))
+                                    .color(if running { TEXT_PRIMARY } else { TEXT_MUTED }),
+                            )
+                            .fill(BG_SURFACE)
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if running { BORDER_STRONG } else { BORDER_SUBTLE },
+                            ))
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(0.0, 24.0)),
+                        )
+                        .on_hover_text("Вкл / выкл буфер отката")
+                        .clicked()
+                    {
+                        self.core.toggle_replay();
+                        if let Ok(c) = self.core.config.lock() {
+                            self.draft.replay_enabled = c.replay_enabled;
+                        }
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("×")
+                                        .font(FontId::new(15.0, FontFamily::Monospace))
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .min_size(Vec2::splat(24.0)),
+                            )
+                            .on_hover_text("Свернуть в трей")
+                            .clicked()
+                        {
+                            self.set_visible(ctx, false);
+                        }
+
+                        ui.add_space(4.0);
+
+                        for (t, label) in [(Tab::Settings, "Настройки"), (Tab::Overview, "Обзор")] {
+                            let active = self.tab == t;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(label)
+                                            .font(FontId::new(12.0, FontFamily::Proportional))
+                                            .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                                    )
+                                    .fill(if active { BG_SURFACE } else { Color32::TRANSPARENT })
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        if active { BORDER_STRONG } else { Color32::TRANSPARENT },
+                                    ))
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(Vec2::new(0.0, 24.0)),
+                                )
+                                .clicked()
+                            {
+                                self.tab = t;
+                                self.rebinding = None;
+                                if t == Tab::Settings {
+                                    self.displays = probe_hardware().displays;
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_overview(&mut self, ui: &mut egui::Ui) {
+        let (has_ff, st) = self.core.replay_status();
+        let cfg = self.core.config.lock().map(|c| c.clone()).unwrap_or_default();
+
+        // Card 1: Replay buffer
+        mono_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("ОТКАТЫ")
+                        .font(FontId::new(10.5, FontFamily::Monospace))
+                        .color(TEXT_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let tracks = if cfg.record_mic { "3 дорожки" } else { "1 дорожка" };
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · CQP {} · {} fps · {}",
+                            st.encoder_label, cfg.cqp, cfg.fps, tracks
+                        ))
+                        .font(FontId::new(10.5, FontFamily::Monospace))
+                        .color(TEXT_MUTED),
+                    );
+                });
+            });
+            ui.add_space(6.0);
+
+            let mb = st.bytes as f64 / (1024.0 * 1024.0);
+            let status_text = if !has_ff {
+                "ffmpeg.exe не найден".to_string()
+            } else if st.saving {
+                "Сохранение отката…".to_string()
+            } else if st.running {
+                if st.seconds > 0 {
+                    format!("Буфер в RAM: {} / {} с  ·  {:.0} МБ", st.seconds, st.max_seconds, mb)
+                } else {
+                    "Запуск захвата экрана…".to_string()
+                }
+            } else {
+                "Буфер остановлен".to_string()
+            };
+            ui.label(
+                RichText::new(status_text)
+                    .font(FontId::new(13.5, FontFamily::Proportional))
+                    .color(TEXT_PRIMARY),
+            );
+
+            if let Some(ref err) = st.last_error {
+                if st.running && st.seconds == 0 {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(err)
+                            .font(FontId::new(10.5, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
+                    );
+                }
+            }
+
+            ui.add_space(8.0);
+            let frac = if st.running && st.max_seconds > 0 {
+                (st.seconds as f32 / st.max_seconds as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let (bar_rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
+            ui.painter()
+                .rect_filled(bar_rect, Rounding::same(2.0), BAR_EMPTY);
+            if frac > 0.0 {
+                let mut fill = bar_rect;
+                fill.set_width(bar_rect.width() * frac);
+                ui.painter()
+                    .rect_filled(fill, Rounding::same(2.0), TEXT_PRIMARY);
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let save_enabled = st.running && st.seconds > 0 && !st.saving;
+                let save_btn = egui::Button::new(
+                    RichText::new(format!("Сохранить откат ({})", cfg.hk_replay.label()))
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .color(if save_enabled { BG_CANVAS } else { TEXT_MUTED }),
+                )
+                .fill(if save_enabled { TEXT_PRIMARY } else { BG_SURFACE })
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .rounding(Rounding::same(7.0))
+                .min_size(Vec2::new(0.0, 30.0));
+                if ui.add_enabled(save_enabled, save_btn).clicked() {
+                    self.core.trigger_save_replay();
+                }
+
+                if ui
+                    .add(secondary_btn(if st.running { "Стоп" } else { "Старт" }, 30.0))
+                    .clicked()
+                {
+                    self.core.toggle_replay();
+                    if let Ok(c) = self.core.config.lock() {
+                        self.draft.replay_enabled = c.replay_enabled;
+                    }
+                }
+
+                if ui.add(secondary_btn("Папка", 30.0)).clicked() {
+                    open_path(&cfg.clips_path());
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+
+        // Card 2: Screenshots
+        mono_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("СКРИНШОТЫ")
+                        .font(FontId::new(10.5, FontFamily::Monospace))
+                        .color(TEXT_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(secondary_btn("Папка", 22.0)).clicked() {
+                        open_path(&cfg.screenshots_path());
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(if cfg.save_png { "Буфер + PNG" } else { "Только буфер" })
+                            .font(FontId::new(10.5, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
+                    );
+                });
+            });
+            ui.add_space(8.0);
+
+            let spacing = 8.0;
+            let btn_w = ((ui.available_width() - spacing * 2.0) / 3.0).max(90.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = spacing;
+                for (title, hk, mode) in [
+                    ("Область", cfg.hk_region.label(), ShotMode::Region),
+                    ("Монитор", cfg.hk_monitor.label(), ShotMode::Monitor),
+                    ("Окно", cfg.hk_window.label(), ShotMode::Window),
+                ] {
+                    let resp = ui
+                        .allocate_ui_with_layout(
+                            Vec2::new(btn_w, 50.0),
+                            Layout::top_down(Align::Center),
+                            |ui| {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(btn_w, 50.0),
+                                    Sense::click(),
+                                );
+                                let fill = if resp.hovered() {
+                                    mono_core::theme::BG_HOVER
+                                } else {
+                                    BG_SURFACE
+                                };
+                                let stroke = if resp.hovered() {
+                                    BORDER_STRONG
+                                } else {
+                                    BORDER_SUBTLE
+                                };
+                                ui.painter().rect(rect, Rounding::same(8.0), fill, Stroke::new(1.0_f32, stroke));
+                                ui.painter().text(
+                                    egui::pos2(rect.center().x, rect.top() + 17.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    title,
+                                    FontId::new(12.5, FontFamily::Proportional),
+                                    TEXT_PRIMARY,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(rect.center().x, rect.top() + 35.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    hk,
+                                    FontId::new(10.0, FontFamily::Monospace),
+                                    TEXT_MUTED,
+                                );
+                                resp
+                            },
+                        )
+                        .inner;
+                    if resp.clicked() {
+                        self.core.trigger_shot(mode, true);
+                    }
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+
+        // Card 3: Recent captures in this session
+        mono_card(ui, |ui| {
+            ui.label(
+                RichText::new("ПОСЛЕДНИЕ ЗА СЕССИЮ")
+                    .font(FontId::new(10.5, FontFamily::Monospace))
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(6.0);
+
+            let items: Vec<_> = self
+                .core
+                .recent
+                .lock()
+                .map(|r| r.iter().cloned().collect())
+                .unwrap_or_default();
+
+            if items.is_empty() {
+                ui.label(
+                    RichText::new("Пока пусто — нажми хоткей или кнопку выше")
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .color(TEXT_MUTED),
+                );
+            } else {
+                for item in items.iter().take(5) {
+                    ui.horizontal(|ui| {
+                        mini_tag(ui, if item.is_clip { "MP4" } else { "PNG" });
+                        let label_resp = ui.add(
+                            egui::Label::new(
+                                RichText::new(&item.label)
+                                    .font(FontId::new(12.0, FontFamily::Proportional))
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .truncate()
+                            .sense(Sense::click()),
+                        );
+                        if label_resp.clicked() {
+                            if let Some(ref p) = item.path {
+                                open_path(p);
+                            }
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if !item.is_clip {
+                                if let Some(ref p) = item.path {
+                                    if ui.add(secondary_btn("Копир.", 20.0)).clicked() {
+                                        match copy_png_file_to_clipboard(p) {
+                                            Ok(()) => self.show_toast("Скопировано в буфер"),
+                                            Err(e) => self.show_toast(e),
+                                        }
+                                    }
+                                    ui.add_space(4.0);
+                                }
+                            }
+                            ui.label(
+                                RichText::new(format!("{} · {}", item.detail, item.time))
+                                    .font(FontId::new(10.5, FontFamily::Monospace))
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+                    ui.add_space(3.0);
+                }
+            }
+        });
+    }
+
+    fn render_settings(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let mut changed = false;
+
+        // Replay settings
+        mono_card(ui, |ui| {
+            ui.label(
+                RichText::new("ОТКАТЫ (NVENC HEVC)")
+                    .font(FontId::new(10.5, FontFamily::Monospace))
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(8.0);
+
+            setting_row(ui, "Длина буфера", |ui| {
+                for secs in [30u32, 60, 90, 120] {
+                    if choice_pill(ui, &format!("{secs}с"), self.draft.buffer_secs == secs) {
+                        self.draft.buffer_secs = secs;
+                        changed = true;
+                    }
+                }
+            });
+
+            setting_row(ui, "Качество (CQP)", |ui| {
+                for qp in [16u8, 18, 20, 23] {
+                    if choice_pill(ui, &qp.to_string(), self.draft.cqp == qp) {
+                        self.draft.cqp = qp;
+                        changed = true;
+                    }
+                }
+            });
+
+            setting_row(ui, "Частота кадров", |ui| {
+                for fps in [30u32, 60] {
+                    if choice_pill(ui, &format!("{fps} fps"), self.draft.fps == fps) {
+                        self.draft.fps = fps;
+                        changed = true;
+                    }
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Монитор для отката")
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .color(TEXT_SECONDARY),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(secondary_btn("↻", 22.0))
+                        .on_hover_text("Обновить список мониторов")
+                        .clicked()
+                    {
+                        self.displays = probe_hardware().displays;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if choice_pill(ui, "Авто (основной)", self.draft.display_name.is_empty()) {
+                    self.draft.display_name.clear();
+                    changed = true;
+                }
+                for (i, d) in self.displays.iter().enumerate() {
+                    let sel = self.draft.display_name == d.device_name;
+                    if choice_pill(ui, &d.label(i), sel) {
+                        self.draft.display_name = d.device_name.clone();
+                        changed = true;
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
+            if ui
+                .checkbox(
+                    &mut self.draft.record_mic,
+                    RichText::new("Записывать микрофон (3 дорожки: All / Games / Mic)")
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .color(TEXT_PRIMARY),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Папка:")
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .color(TEXT_SECONDARY),
+                );
+                let te = ui.add(
+                    egui::TextEdit::singleline(&mut self.draft.clips_dir)
+                        .font(FontId::new(11.5, FontFamily::Monospace))
+                        .desired_width((ui.available_width() - 142.0).max(120.0)),
+                );
+                if te.lost_focus() {
+                    changed = true;
+                }
+                if ui.add(secondary_btn("Обзор…", 24.0)).clicked() {
+                    let core = self.core.clone();
+                    thread::spawn(move || {
+                        if let Some(path) = pick_folder_dialog() {
+                            core.push_ui(UiEvent::PickedDir { is_clips: true, path });
+                        }
+                    });
+                }
+                if ui.add(secondary_btn("Открыть", 24.0)).clicked() {
+                    open_path(&self.draft.clips_path());
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+
+        // Screenshot settings
+        mono_card(ui, |ui| {
+            ui.label(
+                RichText::new("СКРИНШОТЫ")
+                    .font(FontId::new(10.5, FontFamily::Monospace))
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(6.0);
+
+            if ui
+                .checkbox(
+                    &mut self.draft.save_png,
+                    RichText::new("Сохранять PNG на диск (иначе только буфер обмена)")
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .color(TEXT_PRIMARY),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Папка:")
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .color(TEXT_SECONDARY),
+                );
+                let te = ui.add(
+                    egui::TextEdit::singleline(&mut self.draft.screenshots_dir)
+                        .font(FontId::new(11.5, FontFamily::Monospace))
+                        .desired_width((ui.available_width() - 142.0).max(120.0)),
+                );
+                if te.lost_focus() {
+                    changed = true;
+                }
+                if ui.add(secondary_btn("Обзор…", 24.0)).clicked() {
+                    let core = self.core.clone();
+                    thread::spawn(move || {
+                        if let Some(path) = pick_folder_dialog() {
+                            core.push_ui(UiEvent::PickedDir {
+                                is_clips: false,
+                                path,
+                            });
+                        }
+                    });
+                }
+                if ui.add(secondary_btn("Открыть", 24.0)).clicked() {
+                    open_path(&self.draft.screenshots_path());
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+
+        // Hotkeys & system
+        mono_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("ХОТКЕИ И СИСТЕМА")
+                        .font(FontId::new(10.5, FontFamily::Monospace))
+                        .color(TEXT_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(secondary_btn("Сбросить", 20.0)).clicked() {
+                        self.draft.reset_hotkeys();
+                        self.rebinding = None;
+                        changed = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            let hk_rows = [
+                ("Сохранить откат", RebindTarget::Replay, self.draft.hk_replay.label()),
+                ("Скрин области", RebindTarget::Region, self.draft.hk_region.label()),
+                ("Скрин монитора", RebindTarget::Monitor, self.draft.hk_monitor.label()),
+                ("Скрин окна", RebindTarget::Window, self.draft.hk_window.label()),
+            ];
+            for (name, target, label) in hk_rows {
+                let waiting = self.rebinding == Some(target);
+                setting_row(ui, name, |ui| {
+                    let text = if waiting { "Нажми клавишу… (Esc)" } else { &label };
+                    if choice_pill(ui, text, waiting) {
+                        self.rebinding = if waiting { None } else { Some(target) };
+                    }
+                });
+            }
+
+            let busy: Vec<String> = self
+                .core
+                .busy_hotkeys
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if !busy.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Заняты другой программой: {}", busy.join(", ")))
+                        .font(FontId::new(10.5, FontFamily::Monospace))
+                        .color(TEXT_SECONDARY),
+                );
+            }
+
+            ui.add_space(8.0);
+            if ui
+                .checkbox(
+                    &mut self.autostart,
+                    RichText::new("Запускать вместе с Windows (свёрнутым в трей)")
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .color(TEXT_PRIMARY),
+                )
+                .changed()
+            {
+                match set_autostart(AUTOSTART_NAME, self.autostart) {
+                    Ok(()) => self.show_toast(if self.autostart {
+                        "Автозапуск включён"
+                    } else {
+                        "Автозапуск выключен"
+                    }),
+                    Err(e) => {
+                        self.autostart = is_autostart_enabled(AUTOSTART_NAME);
+                        self.show_toast(format!("Ошибка автозапуска: {e}"));
+                    }
+                }
+            }
+
+            if ui
+                .checkbox(
+                    &mut self.draft.notifications,
+                    RichText::new("Тихие уведомления в трее")
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .color(TEXT_PRIMARY),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(secondary_btn("Открыть config.json", 26.0)).clicked() {
+                    let p = AppConfig::config_path();
+                    if let Some(dir) = p.parent() {
+                        open_path(dir);
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(secondary_btn("Выйти из monocap", 26.0)).clicked() {
+                        self.quit_app(ctx);
+                    }
+                });
+            });
+        });
+
+        if changed {
+            self.commit_draft();
+        }
+    }
+}
+
+impl eframe::App for MonocapApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        clear_color()
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_events(ctx);
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.force_quit {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.set_visible(ctx, false);
+        }
+
+        let mut is_vis = self.core.visible.load(Ordering::Relaxed);
+
+        // Two-frame reveal avoids flashing a stale OpenGL back-buffer when reopening from tray.
+        if self.startup_stage >= 2 {
+            if is_vis && !self.was_visible {
+                self.was_visible = true;
+                self.pending_reveal = true;
+            } else if !is_vis && self.was_visible {
+                self.was_visible = false;
+                self.pending_reveal = false;
+                self.repaint_burst = 0;
+                hide_hwnd(self.hwnd);
+            } else if self.pending_reveal && is_vis {
+                self.pending_reveal = false;
+                show_hwnd_on_cursor_monitor(self.hwnd, false);
+                apply_dwm_style(self.hwnd);
+                self.repaint_burst = 3;
+            }
+        }
+
+        // Frame 0 always renders once (even when --minimized, parked offscreen) so GL swapchain is valid.
+        let mut force_render = false;
+        if self.startup_stage == 0 {
+            force_render = true;
+            if self.hide_after_first_frame {
+                self.startup_stage = 2;
+                self.hide_after_first_frame = false;
+                self.was_visible = false;
+                self.core.visible.store(false, Ordering::Relaxed);
+                is_vis = false;
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            } else {
+                self.startup_stage = 1;
+            }
+        } else if self.startup_stage == 1 {
+            self.startup_stage = 2;
+            show_hwnd_on_cursor_monitor(self.hwnd, false);
+            apply_dwm_style(self.hwnd);
+            self.repaint_burst = 2;
+        }
+
+        if !is_vis && !force_render {
+            return;
+        }
+
+        handle_frameless_resize(ctx);
+        self.handle_rebind_input(ctx);
+
+        let (_, st) = self.core.replay_status();
+        self.render_top_bar(ctx, st.running, st.seconds);
+
+        egui::CentralPanel::default()
+            .frame(
+                Frame::none()
+                    .fill(BG_CANVAS)
+                    .inner_margin(Margin::symmetric(14.0, 12.0)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.tab {
+                        Tab::Overview => self.render_overview(ui),
+                        Tab::Settings => self.render_settings(ctx, ui),
+                    });
+            });
+
+        if let Some((msg, at)) = &self.toast {
+            if at.elapsed() < Duration::from_secs(3) {
+                toast_overlay(ctx, "monocap_toast", msg);
+            } else {
+                self.toast = None;
+            }
+        }
+
+        if self.repaint_burst > 0 {
+            self.repaint_burst -= 1;
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+}
+
+fn setting_row(ui: &mut egui::Ui, label: &str, right: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(label)
+                .font(FontId::new(12.0, FontFamily::Proportional))
+                .color(TEXT_SECONDARY),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), right);
+    });
+    ui.add_space(4.0);
+}
+
+fn choice_pill(ui: &mut egui::Ui, text: &str, selected: bool) -> bool {
+    let btn = egui::Button::new(
+        RichText::new(text)
+            .font(FontId::new(11.0, FontFamily::Monospace))
+            .color(if selected { BG_CANVAS } else { TEXT_PRIMARY }),
+    )
+    .fill(if selected { TEXT_PRIMARY } else { BG_SURFACE })
+    .stroke(Stroke::new(
+        1.0_f32,
+        if selected { TEXT_PRIMARY } else { BORDER_SUBTLE },
+    ))
+    .rounding(Rounding::same(6.0))
+    .min_size(Vec2::new(0.0, 24.0));
+    ui.add(btn).clicked()
+}
+
+fn secondary_btn(text: &str, h: f32) -> egui::Button<'_> {
+    egui::Button::new(
+        RichText::new(text)
+            .font(FontId::new(11.5, FontFamily::Proportional))
+            .color(TEXT_PRIMARY),
+    )
+    .fill(BG_SURFACE)
+    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+    .rounding(Rounding::same(6.0))
+    .min_size(Vec2::new(0.0, h))
+}

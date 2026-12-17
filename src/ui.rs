@@ -786,9 +786,9 @@ impl MonocapApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if !item.is_clip {
                                 if let Some(ref p) = item.path {
-                                    if ui.add(secondary_btn("Копир.", 20.0)).clicked() {
+                                    if ui.add(secondary_btn(l.pick("Копир.", "Copy"), 20.0)).clicked() {
                                         match copy_png_file_to_clipboard(p) {
-                                            Ok(()) => self.show_toast("Скопировано в буфер"),
+                                            Ok(()) => self.show_toast(l.pick("Скопировано в буфер", "Copied to clipboard")),
                                             Err(e) => self.show_toast(e),
                                         }
                                     }
@@ -810,26 +810,28 @@ impl MonocapApp {
 
     fn render_settings(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let mut changed = false;
+        let l = self.draft.lang;
 
         // Replay settings
         mono_card(ui, |ui| {
             ui.label(
-                RichText::new("ОТКАТЫ (NVENC HEVC)")
+                RichText::new(l.pick("ОТКАТЫ (NVENC HEVC)", "REPLAY (NVENC HEVC)"))
                     .font(FontId::new(10.5, FontFamily::Monospace))
                     .color(TEXT_MUTED),
             );
             ui.add_space(8.0);
 
-            setting_row(ui, "Длина буфера", |ui| {
+            setting_row(ui, l.pick("Длина буфера", "Buffer length"), |ui| {
+                let sec_u = l.pick("с", "s");
                 for secs in [30u32, 60, 90, 120] {
-                    if choice_pill(ui, &format!("{secs}с"), self.draft.buffer_secs == secs) {
+                    if choice_pill(ui, &format!("{secs}{sec_u}"), self.draft.buffer_secs == secs) {
                         self.draft.buffer_secs = secs;
                         changed = true;
                     }
                 }
             });
 
-            setting_row(ui, "Качество (CQP)", |ui| {
+            setting_row(ui, l.pick("Качество (CQP)", "Quality (CQP)"), |ui| {
                 for qp in [16u8, 18, 20, 23] {
                     if choice_pill(ui, &qp.to_string(), self.draft.cqp == qp) {
                         self.draft.cqp = qp;
@@ -838,7 +840,7 @@ impl MonocapApp {
                 }
             });
 
-            setting_row(ui, "Частота кадров", |ui| {
+            setting_row(ui, l.pick("Частота кадров", "Frame rate"), |ui| {
                 for fps in [30u32, 60] {
                     if choice_pill(ui, &format!("{fps} fps"), self.draft.fps == fps) {
                         self.draft.fps = fps;
@@ -849,14 +851,14 @@ impl MonocapApp {
 
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Монитор для отката")
+                    RichText::new(l.pick("Монитор для отката", "Capture display"))
                         .font(FontId::new(12.0, FontFamily::Proportional))
                         .color(TEXT_SECONDARY),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(secondary_btn("↻", 22.0))
-                        .on_hover_text("Обновить список мониторов")
+                        .on_hover_text(l.pick("Обновить список мониторов", "Refresh displays"))
                         .clicked()
                     {
                         self.displays = probe_hardware().displays;
@@ -865,13 +867,17 @@ impl MonocapApp {
             });
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                if choice_pill(ui, "Авто (основной)", self.draft.display_name.is_empty()) {
+                if choice_pill(
+                    ui,
+                    l.pick("Авто (основной)", "Auto (primary)"),
+                    self.draft.display_name.is_empty(),
+                ) {
                     self.draft.display_name.clear();
                     changed = true;
                 }
                 for (i, d) in self.displays.iter().enumerate() {
                     let sel = self.draft.display_name == d.device_name;
-                    if choice_pill(ui, &d.label(i), sel) {
+                    if choice_pill(ui, &d.label(i, l), sel) {
                         self.draft.display_name = d.device_name.clone();
                         changed = true;
                     }
@@ -989,13 +995,13 @@ impl MonocapApp {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Пауза вне игры (.exe):")
+                    RichText::new(l.pick("Пауза вне игры (.exe):", "Pause outside game (.exe):"))
                         .font(FontId::new(12.0, FontFamily::Proportional))
                         .color(TEXT_SECONDARY),
                 );
                 let te = ui.add(
                     egui::TextEdit::singleline(&mut self.draft.privacy_target_exe)
-                        .hint_text("напр. r5apex.exe")
+                        .hint_text(l.pick("напр. r5apex.exe", "e.g. r5apex.exe"))
                         .font(FontId::new(11.5, FontFamily::Monospace))
                         .desired_width((ui.available_width() - 160.0).max(110.0)),
                 );
@@ -1007,7 +1013,7 @@ impl MonocapApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Папка:")
+                    RichText::new(l.pick("Папка:", "Folder:"))
                         .font(FontId::new(12.0, FontFamily::Proportional))
                         .color(TEXT_SECONDARY),
                 );
@@ -1019,7 +1025,7 @@ impl MonocapApp {
                 if te.lost_focus() {
                     changed = true;
                 }
-                if ui.add(secondary_btn("Обзор…", 24.0)).clicked() {
+                if ui.add(secondary_btn(l.pick("Обзор…", "Browse…"), 24.0)).clicked() {
                     let core = self.core.clone();
                     thread::spawn(move || {
                         if let Some(path) = pick_folder_dialog() {
@@ -1027,7 +1033,7 @@ impl MonocapApp {
                         }
                     });
                 }
-                if ui.add(secondary_btn("Открыть", 24.0)).clicked() {
+                if ui.add(secondary_btn(l.pick("Открыть", "Open"), 24.0)).clicked() {
                     open_path(&self.draft.clips_path());
                 }
             });
@@ -1038,7 +1044,7 @@ impl MonocapApp {
         // Screenshot settings
         mono_card(ui, |ui| {
             ui.label(
-                RichText::new("СКРИНШОТЫ")
+                RichText::new(l.pick("СКРИНШОТЫ", "SCREENSHOTS"))
                     .font(FontId::new(10.5, FontFamily::Monospace))
                     .color(TEXT_MUTED),
             );
@@ -1047,9 +1053,12 @@ impl MonocapApp {
             if ui
                 .checkbox(
                     &mut self.draft.save_png,
-                    RichText::new("Сохранять PNG на диск (иначе только буфер обмена)")
-                        .font(FontId::new(12.0, FontFamily::Proportional))
-                        .color(TEXT_PRIMARY),
+                    RichText::new(l.pick(
+                        "Сохранять PNG на диск (иначе только буфер обмена)",
+                        "Save PNG to disk (otherwise clipboard only)",
+                    ))
+                    .font(FontId::new(12.0, FontFamily::Proportional))
+                    .color(TEXT_PRIMARY),
                 )
                 .changed()
             {
@@ -1059,7 +1068,7 @@ impl MonocapApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Папка:")
+                    RichText::new(l.pick("Папка:", "Folder:"))
                         .font(FontId::new(12.0, FontFamily::Proportional))
                         .color(TEXT_SECONDARY),
                 );
@@ -1071,7 +1080,7 @@ impl MonocapApp {
                 if te.lost_focus() {
                     changed = true;
                 }
-                if ui.add(secondary_btn("Обзор…", 24.0)).clicked() {
+                if ui.add(secondary_btn(l.pick("Обзор…", "Browse…"), 24.0)).clicked() {
                     let core = self.core.clone();
                     thread::spawn(move || {
                         if let Some(path) = pick_folder_dialog() {
@@ -1082,7 +1091,7 @@ impl MonocapApp {
                         }
                     });
                 }
-                if ui.add(secondary_btn("Открыть", 24.0)).clicked() {
+                if ui.add(secondary_btn(l.pick("Открыть", "Open"), 24.0)).clicked() {
                     open_path(&self.draft.screenshots_path());
                 }
             });
@@ -1094,12 +1103,12 @@ impl MonocapApp {
         mono_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("ХОТКЕИ И СИСТЕМА")
+                    RichText::new(l.pick("ХОТКЕИ И СИСТЕМА", "HOTKEYS & SYSTEM"))
                         .font(FontId::new(10.5, FontFamily::Monospace))
                         .color(TEXT_MUTED),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(secondary_btn("Сбросить", 20.0)).clicked() {
+                    if ui.add(secondary_btn(l.pick("Сбросить", "Reset"), 20.0)).clicked() {
                         self.draft.reset_hotkeys();
                         self.cancel_rebind();
                         changed = true;
@@ -1109,19 +1118,23 @@ impl MonocapApp {
             ui.add_space(6.0);
 
             let hk_rows = [
-                ("Сохранить откат", RebindTarget::Replay, self.draft.hk_replay),
-                ("Скрин области", RebindTarget::Region, self.draft.hk_region),
-                ("Скрин монитора", RebindTarget::Monitor, self.draft.hk_monitor),
-                ("Скрин окна", RebindTarget::Window, self.draft.hk_window),
+                (l.pick("Сохранить откат", "Save replay"), RebindTarget::Replay, self.draft.hk_replay),
+                (l.pick("Скрин области", "Region screenshot"), RebindTarget::Region, self.draft.hk_region),
+                (l.pick("Скрин монитора", "Monitor screenshot"), RebindTarget::Monitor, self.draft.hk_monitor),
+                (l.pick("Скрин окна", "Window screenshot"), RebindTarget::Window, self.draft.hk_window),
             ];
             for (name, target, spec) in hk_rows {
                 let waiting = self.rebinding == Some(target);
-                let label = spec.label();
+                let label = if spec.is_enabled() {
+                    spec.label()
+                } else {
+                    l.pick("Выкл", "Off").to_string()
+                };
                 setting_row(ui, name, |ui| {
                     if spec.is_enabled() && !waiting {
                         if ui
                             .add(secondary_btn("×", 24.0))
-                            .on_hover_text("Отключить хоткей")
+                            .on_hover_text(l.pick("Отключить хоткей", "Disable hotkey"))
                             .clicked()
                         {
                             self.assign_hotkey(target, HotkeySpec::DISABLED);
@@ -1131,15 +1144,21 @@ impl MonocapApp {
                     let text = if waiting {
                         let mods = held_modifiers_label();
                         if mods.is_empty() {
-                            "Нажми клавишу… (Backspace — выкл)".to_string()
+                            l.pick(
+                                "Нажми клавишу… (Backspace — выкл)",
+                                "Press a key… (Backspace — off)",
+                            )
+                            .to_string()
                         } else {
                             format!("{mods}+…")
                         }
                     } else {
                         label
                     };
-                    let resp = choice_pill_resp(ui, &text, waiting)
-                        .on_hover_text("Кликни для переназначения · Backspace — выкл · Esc — отмена");
+                    let resp = choice_pill_resp(ui, &text, waiting).on_hover_text(l.pick(
+                        "Кликни для переназначения · Backspace — выкл · Esc — отмена",
+                        "Click to rebind · Backspace — off · Esc — cancel",
+                    ));
                     if resp.clicked() {
                         if waiting {
                             self.cancel_rebind();
@@ -1215,21 +1234,24 @@ impl MonocapApp {
             if ui
                 .checkbox(
                     &mut self.autostart,
-                    RichText::new("Запускать вместе с Windows (свёрнутым в трей)")
-                        .font(FontId::new(12.0, FontFamily::Proportional))
-                        .color(TEXT_PRIMARY),
+                    RichText::new(l.pick(
+                        "Запускать вместе с Windows (свёрнутым в трей)",
+                        "Start with Windows (minimized to tray)",
+                    ))
+                    .font(FontId::new(12.0, FontFamily::Proportional))
+                    .color(TEXT_PRIMARY),
                 )
                 .changed()
             {
                 match set_autostart(AUTOSTART_NAME, self.autostart) {
                     Ok(()) => self.show_toast(if self.autostart {
-                        "Автозапуск включён"
+                        l.pick("Автозапуск включён", "Autostart enabled")
                     } else {
-                        "Автозапуск выключен"
+                        l.pick("Автозапуск выключен", "Autostart disabled")
                     }),
                     Err(e) => {
                         self.autostart = is_autostart_enabled(AUTOSTART_NAME);
-                        self.show_toast(format!("Ошибка автозапуска: {e}"));
+                        self.show_toast(format!("{}: {e}", l.pick("Ошибка автозапуска", "Autostart error")));
                     }
                 }
             }
@@ -1237,7 +1259,7 @@ impl MonocapApp {
             if ui
                 .checkbox(
                     &mut self.draft.notifications,
-                    RichText::new("Тихие уведомления в трее")
+                    RichText::new(l.pick("Тихие уведомления в трее", "Silent tray notifications"))
                         .font(FontId::new(12.0, FontFamily::Proportional))
                         .color(TEXT_PRIMARY),
                 )
@@ -1249,9 +1271,12 @@ impl MonocapApp {
             if ui
                 .checkbox(
                     &mut self.draft.check_updates,
-                    RichText::new("Проверять обновления (GitHub Releases)")
-                        .font(FontId::new(12.0, FontFamily::Proportional))
-                        .color(TEXT_PRIMARY),
+                    RichText::new(l.pick(
+                        "Проверять обновления (GitHub Releases)",
+                        "Check for updates (GitHub Releases)",
+                    ))
+                    .font(FontId::new(12.0, FontFamily::Proportional))
+                    .color(TEXT_PRIMARY),
                 )
                 .changed()
             {
@@ -1268,12 +1293,25 @@ impl MonocapApp {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let status_line = if upd.checking {
-                            format!("v{} · Проверка…", env!("CARGO_PKG_VERSION"))
+                            format!(
+                                "v{} · {}",
+                                env!("CARGO_PKG_VERSION"),
+                                l.pick("Проверка…", "Checking…")
+                            )
                         } else if let Some(ref info) = upd.info {
                             if info.is_newer {
-                                format!("v{} → Доступна {}", env!("CARGO_PKG_VERSION"), info.latest_tag)
+                                format!(
+                                    "v{} → {} {}",
+                                    env!("CARGO_PKG_VERSION"),
+                                    l.pick("Доступна", "Available"),
+                                    info.latest_tag
+                                )
                             } else {
-                                format!("v{} · Актуальная версия", env!("CARGO_PKG_VERSION"))
+                                format!(
+                                    "v{} · {}",
+                                    env!("CARGO_PKG_VERSION"),
+                                    l.pick("Актуальная версия", "Up to date")
+                                )
                             }
                         } else if let Some(ref err) = upd.last_error {
                             let short: String = err.chars().take(28).collect();
@@ -1289,7 +1327,10 @@ impl MonocapApp {
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
-                                .add_enabled(!upd.checking, secondary_btn("Проверить", 22.0))
+                                .add_enabled(
+                                    !upd.checking,
+                                    secondary_btn(l.pick("Проверить", "Check"), 22.0),
+                                )
                                 .clicked()
                             {
                                 self.updater.check_now();
@@ -1297,12 +1338,12 @@ impl MonocapApp {
                             if let Some(ref info) = upd.info {
                                 if info.is_newer {
                                     if info.latest_tag != self.draft.skipped_update_tag
-                                        && ui.add(secondary_btn("Скрыть", 22.0)).clicked()
+                                        && ui.add(secondary_btn(l.pick("Скрыть", "Dismiss"), 22.0)).clicked()
                                     {
                                         self.draft.skipped_update_tag = info.latest_tag.clone();
                                         changed = true;
                                     }
-                                    if choice_pill(ui, "Скачать", true) {
+                                    if choice_pill(ui, l.pick("Скачать", "Download"), true) {
                                         open_url(&info.release_url);
                                     }
                                 }
@@ -1313,14 +1354,14 @@ impl MonocapApp {
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.add(secondary_btn("Открыть config.json", 26.0)).clicked() {
+                if ui.add(secondary_btn(l.pick("Открыть config.json", "Open config.json"), 26.0)).clicked() {
                     let p = AppConfig::config_path();
                     if let Some(dir) = p.parent() {
                         open_path(dir);
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(secondary_btn("Выйти из monocap", 26.0)).clicked() {
+                    if ui.add(secondary_btn(l.pick("Выйти из monocap", "Quit monocap"), 26.0)).clicked() {
                         self.quit_app(ctx);
                     }
                 });

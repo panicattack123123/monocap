@@ -60,11 +60,16 @@ pub struct DisplayTarget {
 }
 
 impl DisplayTarget {
-    pub fn label(&self, index: usize) -> String {
+    pub fn label(&self, index: usize, lang: crate::i18n::Lang) -> String {
         let short_gpu = shorten_gpu_name(&self.gpu_name);
-        let prim = if self.is_primary { " [Осн.]" } else { "" };
+        let prim = if self.is_primary {
+            lang.pick(" [Осн.]", " [Main]")
+        } else {
+            ""
+        };
         format!(
-            "Монитор {} · {}×{} ({}){}",
+            "{} {} · {}×{} ({}){}",
+            lang.pick("Монитор", "Monitor"),
             index + 1,
             self.width,
             self.height,

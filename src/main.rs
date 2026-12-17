@@ -1,11 +1,12 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
-//! monocap — minimalist Windows utility unifying NVENC instant replay and ShareX-style screenshots.
+//! monocap — minimalist Windows utility unifying NVENC/AMF/QSV instant replay and ShareX-style screenshots.
 
 mod annotate;
 mod audio;
 mod config;
 mod display;
+mod i18n;
 mod replay;
 mod screenshot;
 mod tray;
@@ -20,6 +21,7 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 
 use config::AppConfig;
+use i18n::Lang;
 use tray::{build_app_icon_rgba, AppCore};
 use ui::MonocapApp;
 
@@ -28,16 +30,33 @@ fn main() -> eframe::Result<()> {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
-    let start_minimized = std::env::args().any(|a| a == "--minimized");
+    let args: Vec<String> = std::env::args().collect();
+    let start_minimized = args.iter().any(|a| a == "--minimized");
+    let force_en = args.iter().any(|a| a == "--lang-en");
+    let screenshot_path = args
+        .windows(2)
+        .find(|w| w[0] == "--screenshot")
+        .map(|w| w[1].clone());
 
-    let Some(guard) = SingleInstanceGuard::acquire(
-        "Local\\monocap_single_instance",
-        "Local\\monocap_show_event",
-    ) else {
-        return Ok(());
+    let guard = if screenshot_path.is_none() {
+        match SingleInstanceGuard::acquire(
+            "Local\\monocap_single_instance",
+            "Local\\monocap_show_event",
+        ) {
+            Some(g) => Some(g),
+            None => return Ok(()),
+        }
+    } else {
+        None
     };
 
-    let cfg = AppConfig::load();
+    let mut cfg = AppConfig::load();
+    if force_en {
+        cfg.lang = Lang::En;
+    }
+    if screenshot_path.is_some() {
+        cfg.replay_enabled = false;
+    }
     let core = AppCore::new(cfg, !start_minimized);
 
     let icon = Arc::new(egui::IconData {
@@ -50,8 +69,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("monocap")
             .with_icon(icon)
-            .with_inner_size([520.0, 490.0])
-            .with_min_inner_size([480.0, 430.0])
+            .with_inner_size([540.0, 520.0])
+            .with_min_inner_size([500.0, 440.0])
             .with_decorations(false)
             .with_transparent(false)
             .with_visible(false),
@@ -61,6 +80,14 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "monocap",
         options,
-        Box::new(move |cc| Ok(Box::new(MonocapApp::new(cc, core, guard, start_minimized)))),
+        Box::new(move |cc| {
+            Ok(Box::new(MonocapApp::new(
+                cc,
+                core,
+                guard,
+                start_minimized,
+                screenshot_path,
+            )))
+        }),
     )
 }

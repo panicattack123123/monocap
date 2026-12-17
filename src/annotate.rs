@@ -6,6 +6,7 @@ pub enum AnnotTool {
     Arrow,
     Ellipse,
     Freehand,
+    Blur,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,6 +50,13 @@ pub enum Annotation {
         points: Vec<(f32, f32)>,
         color: AnnotColor,
         width: f32,
+    },
+    Blur {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        block: u32,
     },
 }
 
@@ -144,7 +152,85 @@ pub fn rasterize_annotations_into_bgra(
                     }
                 }
             }
+            Annotation::Blur {
+                x0,
+                y0,
+                x1,
+                y1,
+                block,
+            } => {
+                pixelate_rect_bgra(
+                    bgra,
+                    buf_w,
+                    buf_h,
+                    x0 - ox,
+                    y0 - oy,
+                    x1 - ox,
+                    y1 - oy,
+                    *block,
+                );
+            }
         }
+    }
+}
+
+pub fn pixelate_rect_bgra(
+    bgra: &mut [u8],
+    buf_w: u32,
+    buf_h: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    block: u32,
+) {
+    let min_x = x0.min(x1).floor().clamp(0.0, buf_w as f32) as usize;
+    let max_x = x0.max(x1).ceil().clamp(0.0, buf_w as f32) as usize;
+    let min_y = y0.min(y1).floor().clamp(0.0, buf_h as f32) as usize;
+    let max_y = y0.max(y1).ceil().clamp(0.0, buf_h as f32) as usize;
+    if min_x >= max_x || min_y >= max_y {
+        return;
+    }
+    let step = block.max(4) as usize;
+    let stride = buf_w as usize * 4;
+
+    let mut by = min_y;
+    while by < max_y {
+        let y_end = (by + step).min(max_y);
+        let mut bx = min_x;
+        while bx < max_x {
+            let x_end = (bx + step).min(max_x);
+            let mut sb = 0u64;
+            let mut sg = 0u64;
+            let mut sr = 0u64;
+            let mut cnt = 0u64;
+            for y in by..y_end {
+                let row = y * stride;
+                for x in bx..x_end {
+                    let idx = row + x * 4;
+                    sb += bgra[idx] as u64;
+                    sg += bgra[idx + 1] as u64;
+                    sr += bgra[idx + 2] as u64;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                let ab = (sb / cnt) as u8;
+                let ag = (sg / cnt) as u8;
+                let ar = (sr / cnt) as u8;
+                for y in by..y_end {
+                    let row = y * stride;
+                    for x in bx..x_end {
+                        let idx = row + x * 4;
+                        bgra[idx] = ab;
+                        bgra[idx + 1] = ag;
+                        bgra[idx + 2] = ar;
+                    }
+                }
+            }
+            bx = x_end;
+        }
+        by = y_end;
     }
 }
 
@@ -421,6 +507,21 @@ pub fn draw_filled_circle_aa(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blur_pixelates_block_in_bgra() {
+        let mut bgra = vec![0u8; 8 * 8 * 4];
+        for y in 0..8 {
+            for x in 4..8 {
+                let idx = (y * 8 + x) * 4;
+                bgra[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        pixelate_rect_bgra(&mut bgra, 8, 8, 0.0, 0.0, 8.0, 8.0, 8);
+        assert_eq!(bgra[0], 127);
+        assert_eq!(bgra[1], 127);
+        assert_eq!(bgra[2], 127);
+    }
 
     #[test]
     fn arrow_rasterizes_with_offset_and_aa() {

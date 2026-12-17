@@ -650,7 +650,7 @@ fn foreground_process_name() -> String {
 
 // --- Native Win32 frozen-screen region selection & annotation overlay ---
 
-const BAR_W: i32 = 471;
+const BAR_W: i32 = 503;
 const BAR_H: i32 = 38;
 
 #[derive(Clone, Copy)]
@@ -742,7 +742,7 @@ fn toolbar_rect_for_cursor_monitor(vx: i32, vy: i32, vw: i32, vh: i32) -> RECT {
     }
 }
 
-fn toolbar_buttons(bar: RECT) -> [(RECT, ToolbarAction); 14] {
+fn toolbar_buttons(bar: RECT) -> [(RECT, ToolbarAction); 15] {
     let y0 = bar.top + 5;
     let y1 = y0 + 28;
     let mut x = bar.left + 6;
@@ -761,7 +761,8 @@ fn toolbar_buttons(bar: RECT) -> [(RECT, ToolbarAction); 14] {
         mk(4, ToolbarAction::Tool(AnnotTool::Select)),
         mk(4, ToolbarAction::Tool(AnnotTool::Arrow)),
         mk(4, ToolbarAction::Tool(AnnotTool::Ellipse)),
-        mk(9, ToolbarAction::Tool(AnnotTool::Freehand)),
+        mk(4, ToolbarAction::Tool(AnnotTool::Freehand)),
+        mk(9, ToolbarAction::Tool(AnnotTool::Blur)),
         mk(4, ToolbarAction::Color(AnnotColor::Red)),
         mk(4, ToolbarAction::Color(AnnotColor::Yellow)),
         mk(4, ToolbarAction::Color(AnnotColor::Green)),
@@ -980,6 +981,13 @@ unsafe fn build_preview_annotation(st: &OverlayState) -> Option<Annotation> {
                 })
             }
         }
+        AnnotTool::Blur => Some(Annotation::Blur {
+            x0: st.start_x as f32,
+            y0: st.start_y as f32,
+            x1: st.cur_x as f32,
+            y1: st.cur_y as f32,
+            block: 10,
+        }),
     }
 }
 
@@ -1104,6 +1112,27 @@ fn draw_toolbar_icons(bgra: &mut [u8], buf_w: u32, buf_h: u32, st: &OverlayState
                 ];
                 for w in pts.windows(2) {
                     draw_segment_aa(bgra, buf_w, buf_h, w[0].0, w[0].1, w[1].0, w[1].1, fg, 0.95);
+                }
+            }
+            ToolbarAction::Tool(AnnotTool::Blur) => {
+                let x0 = (cx - 6.0) as i32;
+                let y0 = (cy - 6.0) as i32;
+                for gy in 0..3 {
+                    for gx in 0..3 {
+                        let col = if (gx + gy) % 2 == 0 { fg } else { [100, 100, 110] };
+                        for py in (y0 + gy * 4)..(y0 + gy * 4 + 4) {
+                            for px in (x0 + gx * 4)..(x0 + gx * 4 + 4) {
+                                if px >= 0 && py >= 0 && (px as u32) < buf_w && (py as u32) < buf_h
+                                {
+                                    let idx = ((py as u32 * buf_w + px as u32) * 4) as usize;
+                                    bgra[idx] = col[2];
+                                    bgra[idx + 1] = col[1];
+                                    bgra[idx + 2] = col[0];
+                                    bgra[idx + 3] = 255;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             ToolbarAction::Color(c) => {
@@ -1296,6 +1325,18 @@ unsafe extern "system" fn overlay_wndproc(
                         }
                         InvalidateRect(hwnd, null(), 0);
                     }
+                    AnnotTool::Blur => {
+                        if (x1 - st.start_x).abs() >= 4 && (y1 - st.start_y).abs() >= 4 {
+                            st.annotations.push(Annotation::Blur {
+                                x0: st.start_x as f32,
+                                y0: st.start_y as f32,
+                                x1: x1 as f32,
+                                y1: y1 as f32,
+                                block: 10,
+                            });
+                        }
+                        InvalidateRect(hwnd, null(), 0);
+                    }
                 }
             }
             0
@@ -1331,6 +1372,10 @@ unsafe extern "system" fn overlay_wndproc(
                     }
                     0x34 => {
                         st.tool = AnnotTool::Freehand;
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    0x35 => {
+                        st.tool = AnnotTool::Blur;
                         InvalidateRect(hwnd, null(), 0);
                     }
                     0x5A if ctrl => {

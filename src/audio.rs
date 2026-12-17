@@ -2,25 +2,30 @@
 //! into a Windows Named Pipe so FFmpeg never blocks during silence or device switches.
 
 use std::collections::VecDeque;
+use std::f32::consts::TAU;
 use std::fs::OpenOptions;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use windows::core::PCWSTR;
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
-    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
+use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED,
+    COINIT_MULTITHREADED, STGM_READ,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
 };
+use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 use windows_sys::Win32::Storage::FileSystem::{WriteFile, PIPE_ACCESS_OUTBOUND};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -44,6 +49,109 @@ pub enum CaptureKind {
     Microphone,
 }
 
+#[derive(Debug, Clone)]
+pub struct AudioDeviceItem {
+    pub id: String,
+    pub name: String,
+}
+
+/// Lists active Windows WASAPI playback (`Loopback`) or recording (`Microphone`) devices.
+pub fn list_audio_devices(kind: CaptureKind) -> Vec<AudioDeviceItem> {
+    let mut out = Vec::new();
+    unsafe {
+        let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let flow = match kind {
+            CaptureKind::Loopback => eRender,
+            CaptureKind::Microphone => eCapture,
+        };
+        if let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        {
+            if let Ok(coll) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) {
+                let count = coll.GetCount().unwrap_or(0);
+                for i in 0..count {
+                    if let Ok(dev) = coll.Item(i) {
+                        let id = dev
+                            .GetId()
+                            .ok()
+                            .map(|p| {
+                                let s = p.to_string().unwrap_or_default();
+                                CoTaskMemFree(Some(p.0 as *const _));
+                                s
+                            })
+                            .unwrap_or_default();
+                        if id.is_empty() {
+                            continue;
+                        }
+                        let name = device_friendly_name(&dev).unwrap_or_else(|| id.clone());
+                        out.push(AudioDeviceItem { id, name });
+                    }
+                }
+            }
+        }
+        if co_ok {
+            CoUninitialize();
+        }
+    }
+    out
+}
+
+unsafe fn device_friendly_name(dev: &IMMDevice) -> Option<String> {
+    let store = dev.OpenPropertyStore(STGM_READ).ok()?;
+    let prop = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
+    let pwstr = PropVariantToStringAlloc(&prop).ok()?;
+    let name = pwstr.to_string().ok();
+    CoTaskMemFree(Some(pwstr.0 as *const _));
+    name
+}
+
+/// Plays a subtle 65ms dual-tone confirmation chime in-memory (no external WAV file).
+pub fn play_save_chime() {
+    static WAV: OnceLock<Vec<u8>> = OnceLock::new();
+    let wav = WAV.get_or_init(build_chime_wav);
+    unsafe {
+        PlaySoundW(
+            wav.as_ptr() as *const u16,
+            null_mut(),
+            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+        );
+    }
+}
+
+fn build_chime_wav() -> Vec<u8> {
+    let sr: u32 = 44_100;
+    let total = (sr as usize * 70) / 1000; // 70 ms
+    let half = total / 2;
+    let data_bytes = (total * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&sr.to_le_bytes());
+    wav.extend_from_slice(&(sr * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+    for i in 0..total {
+        let t = i as f32 / sr as f32;
+        let (freq, local_pos) = if i < half {
+            (880.0_f32, i as f32 / half as f32)
+        } else {
+            (1318.5_f32, (i - half) as f32 / (total - half) as f32)
+        };
+        let env = (local_pos * std::f32::consts::PI).sin();
+        let s = (TAU * freq * t).sin() * env * 0.16;
+        let pcm = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
+    }
+    wav
+}
+
 pub struct AudioPipe {
     pub pipe_path: String,
     stop: Arc<AtomicBool>,
@@ -51,7 +159,12 @@ pub struct AudioPipe {
 }
 
 impl AudioPipe {
-    pub fn start(pipe_name: String, kind: CaptureKind) -> Result<Self, String> {
+    pub fn start(
+        pipe_name: String,
+        kind: CaptureKind,
+        preferred_device_id: String,
+        gain: f32,
+    ) -> Result<Self, String> {
         let pipe_path = format!(r"\\.\pipe\{pipe_name}");
         let wide: Vec<u16> = pipe_path.encode_utf16().chain(Some(0)).collect();
 
@@ -78,7 +191,7 @@ impl AudioPipe {
         let stop_t = stop.clone();
         let raw_handle = handle as usize;
         let join = thread::spawn(move || {
-            run_pipe_loop(raw_handle as HANDLE, kind, stop_t);
+            run_pipe_loop(raw_handle as HANDLE, kind, preferred_device_id, gain, stop_t);
         });
 
         Ok(Self {
@@ -108,7 +221,13 @@ impl Drop for AudioPipe {
     }
 }
 
-fn run_pipe_loop(pipe: HANDLE, kind: CaptureKind, stop: Arc<AtomicBool>) {
+fn run_pipe_loop(
+    pipe: HANDLE,
+    kind: CaptureKind,
+    preferred_id: String,
+    gain: f32,
+    stop: Arc<AtomicBool>,
+) {
     let connected = unsafe {
         let ok = ConnectNamedPipe(pipe, null_mut());
         ok != 0 || GetLastError() == ERROR_PIPE_CONNECTED
@@ -119,7 +238,7 @@ fn run_pipe_loop(pipe: HANDLE, kind: CaptureKind, stop: Arc<AtomicBool>) {
     }
 
     let co_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-    let mut cap = WasapiStream::open(kind);
+    let mut cap = WasapiStream::open(kind, &preferred_id, gain);
     let mut reopen_at = Instant::now() + Duration::from_secs(2);
     let mut queue: VecDeque<f32> = VecDeque::with_capacity(MAX_QUEUE_FRAMES * CHANNELS);
     let mut out_f32 = Vec::with_capacity(CHUNK_FRAMES * CHANNELS * 4);
@@ -137,7 +256,7 @@ fn run_pipe_loop(pipe: HANDLE, kind: CaptureKind, stop: Arc<AtomicBool>) {
                 reopen_at = Instant::now() + Duration::from_millis(500);
             }
         } else if Instant::now() >= reopen_at {
-            cap = WasapiStream::open(kind);
+            cap = WasapiStream::open(kind, &preferred_id, gain);
             reopen_at = Instant::now() + Duration::from_secs(2);
         }
 
@@ -227,6 +346,8 @@ struct WasapiStream {
     capture: IAudioCaptureClient,
     fmt: SampleFmt,
     kind: CaptureKind,
+    follow_default: bool,
+    gain: f32,
     device_id: String,
     last_dev_check: Instant,
     scratch: Vec<f32>,
@@ -234,7 +355,7 @@ struct WasapiStream {
 }
 
 impl WasapiStream {
-    fn open(kind: CaptureKind) -> Option<Self> {
+    fn open(kind: CaptureKind, preferred_id: &str, gain: f32) -> Option<Self> {
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
@@ -242,7 +363,16 @@ impl WasapiStream {
                 CaptureKind::Loopback => (eRender, AUDCLNT_STREAMFLAGS_LOOPBACK),
                 CaptureKind::Microphone => (eCapture, 0),
             };
-            let dev = enumerator.GetDefaultAudioEndpoint(flow, eConsole).ok()?;
+            let follow_default = preferred_id.trim().is_empty();
+            let dev = if !follow_default {
+                let wide: Vec<u16> = preferred_id.encode_utf16().chain(Some(0)).collect();
+                enumerator
+                    .GetDevice(PCWSTR(wide.as_ptr()))
+                    .or_else(|_| enumerator.GetDefaultAudioEndpoint(flow, eConsole))
+                    .ok()?
+            } else {
+                enumerator.GetDefaultAudioEndpoint(flow, eConsole).ok()?
+            };
             let id_pwstr = dev.GetId().ok()?;
             let device_id = id_pwstr.to_string().unwrap_or_default();
             CoTaskMemFree(Some(id_pwstr.0 as *const _));
@@ -273,6 +403,8 @@ impl WasapiStream {
                 resampler: LinearResampler::new(fmt.rate, TARGET_RATE),
                 fmt,
                 kind,
+                follow_default,
+                gain,
                 device_id,
                 last_dev_check: Instant::now(),
                 scratch: Vec::with_capacity(4096),
@@ -283,7 +415,7 @@ impl WasapiStream {
     /// Drains all ready WASAPI packets into `out` as 48kHz stereo f32 samples.
     /// Returns `false` if the device was invalidated or the default endpoint switched.
     fn drain_into(&mut self, out: &mut VecDeque<f32>) -> bool {
-        if self.last_dev_check.elapsed() >= Duration::from_secs(2) {
+        if self.follow_default && self.last_dev_check.elapsed() >= Duration::from_secs(2) {
             self.last_dev_check = Instant::now();
             if default_device_id(self.kind).as_deref() != Some(self.device_id.as_str()) {
                 return false;
@@ -320,6 +452,11 @@ impl WasapiStream {
                     let byte_len = frames * self.fmt.channels * (self.fmt.bits as usize / 8);
                     let raw = std::slice::from_raw_parts(data_ptr, byte_len);
                     decode_to_stereo_f32(raw, self.fmt, &mut self.scratch);
+                    if (self.gain - 1.0).abs() > 0.01 {
+                        for s in &mut self.scratch {
+                            *s = (*s * self.gain).clamp(-1.0, 1.0);
+                        }
+                    }
                 }
 
                 let _ = self.capture.ReleaseBuffer(num_frames);

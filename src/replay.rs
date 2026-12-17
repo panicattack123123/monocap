@@ -40,6 +40,9 @@ pub struct ReplayParams {
     pub fps: u32,
     pub display_name: String,
     pub record_mic: bool,
+    pub audio_out_id: String,
+    pub audio_mic_id: String,
+    pub mic_gain_pct: u16,
     pub stretch_16_9: bool,
     pub privacy_target_exe: String,
 }
@@ -52,6 +55,9 @@ impl From<&AppConfig> for ReplayParams {
             fps: c.fps,
             display_name: c.display_name.clone(),
             record_mic: c.record_mic,
+            audio_out_id: c.audio_out_id.clone(),
+            audio_mic_id: c.audio_mic_id.clone(),
+            mic_gain_pct: c.mic_gain_pct,
             stretch_16_9: c.stretch_16_9,
             privacy_target_exe: c.privacy_target_exe.clone(),
         }
@@ -562,6 +568,9 @@ impl ReplayEngine {
             && self.params.fps == next.fps
             && self.params.display_name == next.display_name
             && self.params.record_mic == next.record_mic
+            && self.params.audio_out_id == next.audio_out_id
+            && self.params.audio_mic_id == next.audio_mic_id
+            && self.params.mic_gain_pct == next.mic_gain_pct
             && self.params.stretch_16_9 == next.stretch_16_9;
 
         self.params = next;
@@ -791,6 +800,8 @@ fn supervisor_loop(
         let sys_pipe = match AudioPipe::start(
             format!("monocap_sys_{pid}_{gen_base}_{attempt}"),
             CaptureKind::Loopback,
+            params.audio_out_id.clone(),
+            1.0,
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -801,9 +812,12 @@ fn supervisor_loop(
         };
 
         let mic_pipe = if params.record_mic {
+            let mic_gain = (params.mic_gain_pct as f32 / 100.0).clamp(0.25, 3.0);
             match AudioPipe::start(
                 format!("monocap_mic_{pid}_{gen_base}_{attempt}"),
                 CaptureKind::Microphone,
+                params.audio_mic_id.clone(),
+                mic_gain,
             ) {
                 Ok(p) => Some(p),
                 Err(e) => {

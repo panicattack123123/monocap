@@ -398,16 +398,25 @@ impl AppCore {
     }
 
     pub fn trigger_save_replay(self: &Arc<Self>) {
-        let clips_dir = self
+        let (clips_dir, play_sound, lang) = self
             .config
             .lock()
-            .map(|c| c.clips_path())
-            .unwrap_or_else(|_| crate::config::default_clips_dir());
+            .map(|c| (c.clips_path(), c.save_sound, c.lang))
+            .unwrap_or_else(|_| {
+                (
+                    crate::config::default_clips_dir(),
+                    true,
+                    crate::i18n::Lang::default(),
+                )
+            });
 
         let core = self.clone();
         let res = if let Ok(r) = self.replay.lock() {
             r.save_async(clips_dir, move |done| match done {
                 Ok((path, secs, bytes)) => {
+                    if play_sound {
+                        crate::audio::play_save_chime();
+                    }
                     let name = path
                         .file_name()
                         .and_then(|s| s.to_str())
@@ -417,20 +426,32 @@ impl AppCore {
                     core.push_recent(RecentItem {
                         is_clip: true,
                         label: name.clone(),
-                        detail: format!("{secs}с · {mb:.1} МБ"),
+                        detail: format!(
+                            "{secs}{} · {mb:.1} {}",
+                            lang.pick("с", "s"),
+                            lang.pick("МБ", "MB")
+                        ),
                         time: Local::now().format("%H:%M").to_string(),
                         path: Some(path),
                     });
-                    core.notify(format!("Откат сохранён ({secs}с, {mb:.1} МБ)"), name);
+                    core.notify(
+                        format!(
+                            "{} ({secs}{}, {mb:.1} {})",
+                            lang.pick("Откат сохранён", "Replay saved"),
+                            lang.pick("с", "s"),
+                            lang.pick("МБ", "MB")
+                        ),
+                        name,
+                    );
                 }
-                Err(e) => core.notify("Ошибка сохранения отката", e),
+                Err(e) => core.notify(lang.pick("Ошибка сохранения отката", "Replay save failed"), e),
             })
         } else {
-            Err("Буфер недоступен".into())
+            Err(lang.pick("Буфер недоступен", "Buffer unavailable").into())
         };
 
         if let Err(e) = res {
-            self.notify("Откат не готов", e);
+            self.notify(lang.pick("Откат не готов", "Replay not ready"), e);
         }
     }
 
@@ -749,18 +770,25 @@ unsafe fn show_context_menu(hwnd: HWND, core: &AppCore) {
         .lock()
         .map(|c| c.clone())
         .unwrap_or_default();
+    let l = cfg.lang;
 
     let status_label = if !has_ff {
-        "Откат: нет ffmpeg.exe".to_string()
+        l.pick("Откат: нет ffmpeg.exe", "Replay: no ffmpeg.exe").to_string()
     } else if st.running {
         let mb = st.bytes as f64 / (1024.0 * 1024.0);
         if st.seconds > 0 {
-            format!("Откат: ВКЛ ({}с / {mb:.0} МБ)", st.seconds)
+            format!(
+                "{} ({}{} / {mb:.0} {})",
+                l.pick("Откат: ВКЛ", "Replay: ON"),
+                st.seconds,
+                l.pick("с", "s"),
+                l.pick("МБ", "MB")
+            )
         } else {
-            "Откат: запуск…".to_string()
+            l.pick("Откат: запуск…", "Replay: starting…").to_string()
         }
     } else {
-        "Откат: ВЫКЛ".to_string()
+        l.pick("Откат: ВЫКЛ", "Replay: OFF").to_string()
     };
 
     let menu = CreatePopupMenu();
@@ -780,44 +808,44 @@ unsafe fn show_context_menu(hwnd: HWND, core: &AppCore) {
         }
     };
 
-    add(MF_STRING, CMD_OPEN_UI, "Открыть monocap");
+    add(MF_STRING, CMD_OPEN_UI, l.pick("Открыть monocap", "Open monocap"));
     add(MF_STRING | MF_GRAYED, 0, &status_label);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     add(
         MF_STRING,
         CMD_SAVE_REPLAY,
-        &with_hk("Сохранить откат", cfg.hk_replay),
+        &with_hk(l.pick("Сохранить откат", "Save Replay"), cfg.hk_replay),
     );
     add(
         MF_STRING,
         CMD_TOGGLE_REPLAY,
         if st.running {
-            "Остановить буфер"
+            l.pick("Остановить буфер", "Stop Replay Buffer")
         } else {
-            "Запустить буфер"
+            l.pick("Запустить буфер", "Start Replay Buffer")
         },
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     add(
         MF_STRING,
         CMD_SHOT_REGION,
-        &with_hk("Скрин области", cfg.hk_region),
+        &with_hk(l.pick("Скрин области", "Screenshot Region"), cfg.hk_region),
     );
     add(
         MF_STRING,
         CMD_SHOT_MONITOR,
-        &with_hk("Скрин монитора", cfg.hk_monitor),
+        &with_hk(l.pick("Скрин монитора", "Screenshot Monitor"), cfg.hk_monitor),
     );
     add(
         MF_STRING,
         CMD_SHOT_WINDOW,
-        &with_hk("Скрин окна", cfg.hk_window),
+        &with_hk(l.pick("Скрин окна", "Screenshot Window"), cfg.hk_window),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    add(MF_STRING, CMD_OPEN_CLIPS, "Папка клипов");
-    add(MF_STRING, CMD_OPEN_SHOTS, "Папка скриншотов");
+    add(MF_STRING, CMD_OPEN_CLIPS, l.pick("Папка клипов", "Clips Folder"));
+    add(MF_STRING, CMD_OPEN_SHOTS, l.pick("Папка скриншотов", "Screenshots Folder"));
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    add(MF_STRING, CMD_QUIT, "Выход");
+    add(MF_STRING, CMD_QUIT, l.pick("Выход", "Quit"));
 
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);

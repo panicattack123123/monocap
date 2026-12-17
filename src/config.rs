@@ -9,6 +9,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_OEM_6, VK_SNAPSHOT,
 };
 
+use crate::i18n::Lang;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeySpec {
     pub ctrl: bool,
@@ -116,12 +118,19 @@ pub fn vk_name(vk: u32) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub lang: Lang,
     pub replay_enabled: bool,
     pub buffer_secs: u32,
     pub cqp: u8,
     pub fps: u32,
     pub display_name: String,
     pub record_mic: bool,
+    #[serde(default)]
+    pub audio_out_id: String,
+    #[serde(default)]
+    pub audio_mic_id: String,
+    #[serde(default = "default_mic_gain")]
+    pub mic_gain_pct: u16,
     #[serde(default)]
     pub stretch_16_9: bool,
     #[serde(default)]
@@ -130,6 +139,8 @@ pub struct AppConfig {
     pub save_png: bool,
     pub screenshots_dir: String,
     pub notifications: bool,
+    #[serde(default = "default_true")]
+    pub save_sound: bool,
     #[serde(default = "default_true")]
     pub check_updates: bool,
     #[serde(default)]
@@ -143,18 +154,23 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            lang: Lang::default(),
             replay_enabled: true,
             buffer_secs: 90,
             cqp: 18,
             fps: 60,
             display_name: String::new(),
             record_mic: true,
+            audio_out_id: String::new(),
+            audio_mic_id: String::new(),
+            mic_gain_pct: 100,
             stretch_16_9: false,
             privacy_target_exe: String::new(),
             clips_dir: default_clips_dir().to_string_lossy().into_owned(),
             save_png: true,
             screenshots_dir: default_screenshots_dir().to_string_lossy().into_owned(),
             notifications: true,
+            save_sound: true,
             check_updates: true,
             skipped_update_tag: String::new(),
             hk_replay: HotkeySpec {
@@ -224,6 +240,7 @@ impl AppConfig {
         self.buffer_secs = self.buffer_secs.clamp(10, 300);
         self.cqp = self.cqp.clamp(12, 32);
         self.fps = if self.fps <= 30 { 30 } else { 60 };
+        self.mic_gain_pct = self.mic_gain_pct.clamp(25, 300);
         if self.clips_dir.trim().is_empty() {
             self.clips_dir = default_clips_dir().to_string_lossy().into_owned();
         }
@@ -238,6 +255,9 @@ impl AppConfig {
             || self.fps != other.fps
             || self.display_name != other.display_name
             || self.record_mic != other.record_mic
+            || self.audio_out_id != other.audio_out_id
+            || self.audio_mic_id != other.audio_mic_id
+            || self.mic_gain_pct != other.mic_gain_pct
             || self.stretch_16_9 != other.stretch_16_9
             || self.privacy_target_exe != other.privacy_target_exe
     }
@@ -268,6 +288,10 @@ impl AppConfig {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_mic_gain() -> u16 {
+    100
 }
 
 pub fn default_clips_dir() -> PathBuf {

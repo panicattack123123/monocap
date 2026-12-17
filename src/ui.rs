@@ -26,8 +26,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 
+use crate::audio::{list_audio_devices, AudioDeviceItem, CaptureKind};
 use crate::config::{AppConfig, HotkeySpec};
 use crate::display::{pick_folder_dialog, probe_hardware, DisplayTarget};
+use crate::i18n::Lang;
 use crate::screenshot::copy_png_file_to_clipboard;
 use crate::tray::{open_path, spawn_tray_and_hotkeys, AppCore, ShotMode, UiEvent};
 
@@ -49,12 +51,14 @@ enum RebindTarget {
 
 pub struct MonocapApp {
     core: Arc<AppCore>,
-    _guard: Arc<SingleInstanceGuard>,
+    _guard: Option<Arc<SingleInstanceGuard>>,
     updater: UpdaterHandle,
     hwnd: isize,
     tab: Tab,
     draft: AppConfig,
     displays: Vec<DisplayTarget>,
+    audio_outs: Vec<AudioDeviceItem>,
+    audio_mics: Vec<AudioDeviceItem>,
     autostart: bool,
     rebinding: Option<RebindTarget>,
     rebind_prev_down: [bool; 256],
@@ -66,14 +70,19 @@ pub struct MonocapApp {
     pending_reveal: bool,
     repaint_burst: u8,
     force_quit: bool,
+
+    screenshot_path: Option<String>,
+    screenshot_started: Instant,
+    screenshot_requested: bool,
 }
 
 impl MonocapApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         core: Arc<AppCore>,
-        guard: SingleInstanceGuard,
+        guard: Option<SingleInstanceGuard>,
         start_minimized: bool,
+        screenshot_path: Option<String>,
     ) -> Self {
         configure_fonts_and_style(
             &cc.egui_ctx,
@@ -99,11 +108,13 @@ impl MonocapApp {
             apply_dwm_style(hwnd);
         }
 
-        let _tray_thread = spawn_tray_and_hotkeys(core.clone());
+        if screenshot_path.is_none() {
+            let _tray_thread = spawn_tray_and_hotkeys(core.clone());
+        }
 
-        let guard = Arc::new(guard);
-        {
-            let g_wait = guard.clone();
+        let guard = guard.map(Arc::new);
+        if let Some(ref g) = guard {
+            let g_wait = g.clone();
             let c_wait = core.clone();
             thread::spawn(move || {
                 while !c_wait.stop.load(Ordering::Relaxed) {
@@ -128,9 +139,11 @@ impl MonocapApp {
 
         let draft = core.config.lock().map(|c| c.clone()).unwrap_or_default();
         let displays = probe_hardware().displays;
+        let audio_outs = list_audio_devices(CaptureKind::Loopback);
+        let audio_mics = list_audio_devices(CaptureKind::Microphone);
         let autostart = is_autostart_enabled(AUTOSTART_NAME);
 
-        let updater = {
+        let updater = if screenshot_path.is_none() {
             let c_en = core.clone();
             let c_stop = core.clone();
             let c_vis = core.clone();
@@ -146,6 +159,8 @@ impl MonocapApp {
                     }
                 },
             )
+        } else {
+            UpdaterHandle::disabled("panicattack123123/monocap", env!("CARGO_PKG_VERSION"))
         };
 
         Self {
@@ -156,6 +171,8 @@ impl MonocapApp {
             tab: Tab::Overview,
             draft,
             displays,
+            audio_outs,
+            audio_mics,
             autostart,
             rebinding: None,
             rebind_prev_down: [false; 256],
@@ -166,6 +183,9 @@ impl MonocapApp {
             pending_reveal: false,
             repaint_burst: 2,
             force_quit: false,
+            screenshot_path,
+            screenshot_started: Instant::now(),
+            screenshot_requested: false,
         }
     }
 
@@ -198,7 +218,9 @@ impl MonocapApp {
     fn quit_app(&mut self, ctx: &egui::Context) {
         self.force_quit = true;
         self.core.shutdown();
-        self._guard.signal_waiter();
+        if let Some(ref g) = self._guard {
+            g.signal_waiter();
+        }
         // Wait for Shell_NotifyIconW(NIM_DELETE), then exit directly so a hidden eframe/winit
         // window can never linger and hold the single-instance mutex.
         self.core.wait_tray_closed(Duration::from_millis(400));
@@ -330,6 +352,7 @@ impl MonocapApp {
     }
 
     fn render_top_bar(&mut self, ctx: &egui::Context, running: bool, secs: usize) {
+        let l = self.draft.lang;
         let dot_col = if running { TEXT_PRIMARY } else { TEXT_MUTED };
 
         egui::TopBottomPanel::top("monocap_top")
@@ -364,7 +387,7 @@ impl MonocapApp {
                     ui.add_space(6.0);
 
                     let pill = if running {
-                        format!("ON · {secs}с")
+                        format!("ON · {secs}{}", l.pick("с", "s"))
                     } else {
                         "OFF".to_string()
                     };
@@ -422,7 +445,10 @@ impl MonocapApp {
 
                         ui.add_space(4.0);
 
-                        for (t, label) in [(Tab::Settings, "Настройки"), (Tab::Overview, "Обзор")] {
+                        for (t, label) in [
+                            (Tab::Settings, l.pick("Настройки", "Settings")),
+                            (Tab::Overview, l.pick("Обзор", "Overview")),
+                        ] {
                             let active = self.tab == t;
                             if ui
                                 .add(
@@ -445,6 +471,8 @@ impl MonocapApp {
                                 self.cancel_rebind();
                                 if t == Tab::Settings {
                                     self.displays = probe_hardware().displays;
+                                    self.audio_outs = list_audio_devices(CaptureKind::Loopback);
+                                    self.audio_mics = list_audio_devices(CaptureKind::Microphone);
                                 }
                             }
                         }
@@ -454,6 +482,7 @@ impl MonocapApp {
     }
 
     fn render_overview(&mut self, ui: &mut egui::Ui) {
+        let l = self.draft.lang;
         let (has_ff, st) = self.core.replay_status();
         let cfg = self.core.config.lock().map(|c| c.clone()).unwrap_or_default();
 
@@ -461,12 +490,16 @@ impl MonocapApp {
         mono_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("ОТКАТЫ")
+                    RichText::new(l.pick("ОТКАТЫ", "INSTANT REPLAY"))
                         .font(FontId::new(10.5, FontFamily::Monospace))
                         .color(TEXT_MUTED),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let tracks = if cfg.record_mic { "3 дорожки" } else { "1 дорожка" };
+                    let tracks = if cfg.record_mic {
+                        l.pick("3 дорожки", "3 tracks")
+                    } else {
+                        l.pick("1 дорожка", "1 track")
+                    };
                     ui.label(
                         RichText::new(format!(
                             "{} · CQP {} · {} fps · {}",
@@ -490,25 +523,41 @@ impl MonocapApp {
             let status_text = if let Some(ref stage) = dl_stage {
                 stage.clone()
             } else if !has_ff {
-                "ffmpeg.exe не найден (нужен только для откатов)".to_string()
+                l.pick(
+                    "ffmpeg.exe не найден (нужен только для откатов)",
+                    "ffmpeg.exe not found (required for replays only)",
+                )
+                .to_string()
             } else if st.saving {
-                "Сохранение отката…".to_string()
+                l.pick("Сохранение отката…", "Saving replay…").to_string()
             } else if st.running {
                 if st.privacy_paused {
                     format!(
-                        "Пауза (вне {})  ·  {} / {} с  ·  {:.0} МБ",
+                        "{} ({})  ·  {} / {} {}  ·  {:.0} {}",
+                        l.pick("Пауза вне", "Paused outside"),
                         cfg.privacy_target_exe.trim(),
                         st.seconds,
                         st.max_seconds,
-                        mb
+                        l.pick("с", "s"),
+                        mb,
+                        l.pick("МБ", "MB")
                     )
                 } else if st.seconds > 0 {
-                    format!("Буфер в RAM: {} / {} с  ·  {:.0} МБ", st.seconds, st.max_seconds, mb)
+                    format!(
+                        "{}: {} / {} {}  ·  {:.0} {}",
+                        l.pick("Буфер в RAM", "RAM buffer"),
+                        st.seconds,
+                        st.max_seconds,
+                        l.pick("с", "s"),
+                        mb,
+                        l.pick("МБ", "MB")
+                    )
                 } else {
-                    "Запуск захвата экрана…".to_string()
+                    l.pick("Запуск захвата экрана…", "Starting screen capture…")
+                        .to_string()
                 }
             } else {
-                "Буфер остановлен".to_string()
+                l.pick("Буфер остановлен", "Replay buffer stopped").to_string()
             };
             ui.label(
                 RichText::new(status_text)
@@ -567,7 +616,11 @@ impl MonocapApp {
                 } else {
                     let save_enabled = st.running && st.seconds > 0 && !st.saving;
                     let save_btn = egui::Button::new(
-                        RichText::new(format!("Сохранить откат ({})", cfg.hk_replay.label()))
+                        RichText::new(format!(
+                            "{} ({})",
+                            l.pick("Сохранить откат", "Save Replay"),
+                            cfg.hk_replay.label()
+                        ))
                             .font(FontId::new(12.0, FontFamily::Proportional))
                             .color(if save_enabled { BG_CANVAS } else { TEXT_MUTED }),
                     )
@@ -580,7 +633,14 @@ impl MonocapApp {
                     }
 
                     if ui
-                        .add(secondary_btn(if st.running { "Стоп" } else { "Старт" }, 30.0))
+                        .add(secondary_btn(
+                            if st.running {
+                                l.pick("Стоп", "Stop")
+                            } else {
+                                l.pick("Старт", "Start")
+                            },
+                            30.0,
+                        ))
                         .clicked()
                     {
                         self.core.toggle_replay();
@@ -590,7 +650,7 @@ impl MonocapApp {
                     }
                 }
 
-                if ui.add(secondary_btn("Папка", 30.0)).clicked() {
+                if ui.add(secondary_btn(l.pick("Папка", "Folder"), 30.0)).clicked() {
                     open_path(&cfg.clips_path());
                 }
             });
@@ -602,19 +662,23 @@ impl MonocapApp {
         mono_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("СКРИНШОТЫ")
+                    RichText::new(l.pick("СКРИНШОТЫ", "SCREENSHOTS"))
                         .font(FontId::new(10.5, FontFamily::Monospace))
                         .color(TEXT_MUTED),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(secondary_btn("Папка", 22.0)).clicked() {
+                    if ui.add(secondary_btn(l.pick("Папка", "Folder"), 22.0)).clicked() {
                         open_path(&cfg.screenshots_path());
                     }
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(if cfg.save_png { "Буфер + PNG" } else { "Только буфер" })
-                            .font(FontId::new(10.5, FontFamily::Monospace))
-                            .color(TEXT_MUTED),
+                        RichText::new(if cfg.save_png {
+                            l.pick("Буфер + PNG", "Clipboard + PNG")
+                        } else {
+                            l.pick("Только буфер", "Clipboard only")
+                        })
+                        .font(FontId::new(10.5, FontFamily::Monospace))
+                        .color(TEXT_MUTED),
                     );
                 });
             });
@@ -625,9 +689,9 @@ impl MonocapApp {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = spacing;
                 for (title, hk, mode) in [
-                    ("Область", cfg.hk_region.label(), ShotMode::Region),
-                    ("Монитор", cfg.hk_monitor.label(), ShotMode::Monitor),
-                    ("Окно", cfg.hk_window.label(), ShotMode::Window),
+                    (l.pick("Область", "Region"), cfg.hk_region.label(), ShotMode::Region),
+                    (l.pick("Монитор", "Monitor"), cfg.hk_monitor.label(), ShotMode::Monitor),
+                    (l.pick("Окно", "Window"), cfg.hk_window.label(), ShotMode::Window),
                 ] {
                     let resp = ui
                         .allocate_ui_with_layout(
@@ -679,7 +743,7 @@ impl MonocapApp {
         // Card 3: Recent captures in this session
         mono_card(ui, |ui| {
             ui.label(
-                RichText::new("ПОСЛЕДНИЕ ЗА СЕССИЮ")
+                RichText::new(l.pick("ПОСЛЕДНИЕ ЗА СЕССИЮ", "RECENT THIS SESSION"))
                     .font(FontId::new(10.5, FontFamily::Monospace))
                     .color(TEXT_MUTED),
             );
@@ -694,9 +758,12 @@ impl MonocapApp {
 
             if items.is_empty() {
                 ui.label(
-                    RichText::new("Пока пусто — нажми хоткей или кнопку выше")
-                        .font(FontId::new(12.0, FontFamily::Proportional))
-                        .color(TEXT_MUTED),
+                    RichText::new(l.pick(
+                        "Пока пусто — нажми хоткей или кнопку выше",
+                        "Nothing yet — press a hotkey or button above",
+                    ))
+                    .font(FontId::new(12.0, FontFamily::Proportional))
+                    .color(TEXT_MUTED),
                 );
             } else {
                 for item in items.iter().take(5) {
@@ -815,22 +882,104 @@ impl MonocapApp {
             if ui
                 .checkbox(
                     &mut self.draft.record_mic,
-                    RichText::new("Записывать микрофон (3 дорожки: All / Games / Mic)")
-                        .font(FontId::new(12.0, FontFamily::Proportional))
-                        .color(TEXT_PRIMARY),
+                    RichText::new(self.draft.lang.pick(
+                        "Записывать микрофон (3 дорожки: All / Games / Mic)",
+                        "Record microphone (3 tracks: All / Games / Mic)",
+                    ))
+                    .font(FontId::new(12.0, FontFamily::Proportional))
+                    .color(TEXT_PRIMARY),
                 )
                 .changed()
             {
                 changed = true;
             }
 
+            let l = self.draft.lang;
+            let default_lbl = l.pick("По умолчанию", "System default");
+
+            // WASAPI output & mic device pickers
+            ui.add_space(4.0);
+            setting_row(ui, l.pick("Звук ПК (вывод)", "Desktop audio"), |ui| {
+                let sel_name = self
+                    .audio_outs
+                    .iter()
+                    .find(|d| d.id == self.draft.audio_out_id)
+                    .map(|d| d.name.as_str())
+                    .unwrap_or(default_lbl);
+                egui::ComboBox::from_id_salt("monocap_audio_out")
+                    .width(230.0)
+                    .selected_text(truncate_label(sel_name, 30))
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(self.draft.audio_out_id.is_empty(), default_lbl)
+                            .clicked()
+                        {
+                            self.draft.audio_out_id.clear();
+                            changed = true;
+                        }
+                        for d in &self.audio_outs {
+                            if ui
+                                .selectable_label(self.draft.audio_out_id == d.id, &d.name)
+                                .clicked()
+                            {
+                                self.draft.audio_out_id = d.id.clone();
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+
+            if self.draft.record_mic {
+                setting_row(ui, l.pick("Микрофон", "Microphone"), |ui| {
+                    let sel_name = self
+                        .audio_mics
+                        .iter()
+                        .find(|d| d.id == self.draft.audio_mic_id)
+                        .map(|d| d.name.as_str())
+                        .unwrap_or(default_lbl);
+                    egui::ComboBox::from_id_salt("monocap_audio_mic")
+                        .width(230.0)
+                        .selected_text(truncate_label(sel_name, 30))
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(self.draft.audio_mic_id.is_empty(), default_lbl)
+                                .clicked()
+                            {
+                                self.draft.audio_mic_id.clear();
+                                changed = true;
+                            }
+                            for d in &self.audio_mics {
+                                if ui
+                                    .selectable_label(self.draft.audio_mic_id == d.id, &d.name)
+                                    .clicked()
+                                {
+                                    self.draft.audio_mic_id = d.id.clone();
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+
+                setting_row(ui, l.pick("Громкость микрофона", "Mic gain"), |ui| {
+                    for pct in [200u16, 150, 100, 50] {
+                        if choice_pill(ui, &format!("{pct}%"), self.draft.mic_gain_pct == pct) {
+                            self.draft.mic_gain_pct = pct;
+                            changed = true;
+                        }
+                    }
+                });
+            }
+
             ui.add_space(4.0);
             if ui
                 .checkbox(
                     &mut self.draft.stretch_16_9,
-                    RichText::new("Растянуть 4:3 до 16:9 (Discord/Telegram; откл. 0-copy)")
-                        .font(FontId::new(12.0, FontFamily::Proportional))
-                        .color(TEXT_PRIMARY),
+                    RichText::new(l.pick(
+                        "Растянуть 4:3 до 16:9 (Discord/Telegram; откл. 0-copy)",
+                        "Stretch 4:3 to 16:9 (Discord/Telegram; disables 0-copy)",
+                    ))
+                    .font(FontId::new(12.0, FontFamily::Proportional))
+                    .color(TEXT_PRIMARY),
                 )
                 .changed()
             {
@@ -1015,15 +1164,54 @@ impl MonocapApp {
                 .map(|g| g.clone())
                 .unwrap_or_default();
             if !busy.is_empty() {
+                let l = self.draft.lang;
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(format!("Заняты другой программой: {}", busy.join(", ")))
-                        .font(FontId::new(10.5, FontFamily::Monospace))
-                        .color(TEXT_SECONDARY),
+                    RichText::new(format!(
+                        "{}: {}",
+                        l.pick("Заняты другой программой", "Busy (used by another app)"),
+                        busy.join(", ")
+                    ))
+                    .font(FontId::new(10.5, FontFamily::Monospace))
+                    .color(TEXT_SECONDARY),
                 );
+                if busy.iter().any(|b| b.eq_ignore_ascii_case("Win+Shift+S")) {
+                    ui.label(
+                        RichText::new(l.pick(
+                            "Подсказка: Win+Shift+S занят Windows Snipping Tool — кликни выше, чтобы переназначить",
+                            "Tip: Win+Shift+S is reserved by Windows Snipping Tool — click above to rebind",
+                        ))
+                        .font(FontId::new(10.5, FontFamily::Proportional))
+                        .color(TEXT_MUTED),
+                    );
+                }
             }
 
+            let l = self.draft.lang;
             ui.add_space(8.0);
+            setting_row(ui, l.pick("Язык / Language", "Language"), |ui| {
+                for lang in Lang::ALL {
+                    if choice_pill(ui, lang.display_name(), self.draft.lang == lang) {
+                        self.draft.lang = lang;
+                        changed = true;
+                    }
+                }
+            });
+
+            if ui
+                .checkbox(
+                    &mut self.draft.save_sound,
+                    RichText::new(l.pick(
+                        "Тихий звук при сохранении отката",
+                        "Play soft chime when replay is saved",
+                    ))
+                    .font(FontId::new(12.0, FontFamily::Proportional))
+                    .color(TEXT_PRIMARY),
+                )
+                .changed()
+            {
+                changed = true;
+            }
             if ui
                 .checkbox(
                     &mut self.autostart,
@@ -1152,6 +1340,24 @@ impl eframe::App for MonocapApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events(ctx);
+
+        if let Some(ref shot_path) = self.screenshot_path.clone() {
+            let captured = ctx.input(|i| {
+                i.events.iter().find_map(|ev| match ev {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(img) = captured {
+                save_egui_screenshot_png(&img, shot_path);
+                self.quit_app(ctx);
+                return;
+            }
+            if !self.screenshot_requested && self.screenshot_started.elapsed() >= Duration::from_millis(350) {
+                self.screenshot_requested = true;
+                ctx.send_viewport_cmd(ViewportCommand::Screenshot);
+            }
+        }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.force_quit {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -1313,6 +1519,38 @@ fn secondary_btn(text: &str, h: f32) -> egui::Button<'_> {
     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
     .rounding(Rounding::same(6.0))
     .min_size(Vec2::new(0.0, h))
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn save_egui_screenshot_png(img: &egui::ColorImage, path: &str) {
+    let w = img.size[0] as u32;
+    let h = img.size[1] as u32;
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for c in &img.pixels {
+        rgb.push(c.r());
+        rgb.push(c.g());
+        rgb.push(c.b());
+    }
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(file) = std::fs::File::create(path) {
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        if let Ok(mut writer) = enc.write_header() {
+            let _ = writer.write_image_data(&rgb);
+        }
+    }
 }
 
 fn is_bindable_vk(vk: u32) -> bool {

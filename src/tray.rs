@@ -87,6 +87,7 @@ pub struct AppCore {
     pub replay: Mutex<ReplayEngine>,
     pub recent: Mutex<VecDeque<RecentItem>>,
     pub busy_hotkeys: Mutex<Vec<String>>,
+    pub ffmpeg_download_stage: Mutex<Option<String>>,
     ui_events: Mutex<VecDeque<UiEvent>>,
     egui_ctx: Mutex<Option<egui::Context>>,
     pub visible: AtomicBool,
@@ -108,6 +109,7 @@ impl AppCore {
             replay: Mutex::new(engine),
             recent: Mutex::new(VecDeque::with_capacity(8)),
             busy_hotkeys: Mutex::new(Vec::new()),
+            ffmpeg_download_stage: Mutex::new(None),
             ui_events: Mutex::new(VecDeque::new()),
             egui_ctx: Mutex::new(None),
             visible: AtomicBool::new(initial_visible),
@@ -233,6 +235,68 @@ impl AppCore {
         let hwnd = self.tray_hwnd.load(Ordering::Relaxed) as HWND;
         if !hwnd.is_null() {
             unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+        }
+    }
+
+    pub fn download_ffmpeg_async(self: &Arc<Self>) {
+        if let Ok(mut st) = self.ffmpeg_download_stage.lock() {
+            if st.is_some() {
+                return;
+            }
+            *st = Some("Подготовка к загрузке…".to_string());
+        } else {
+            return;
+        }
+        self.request_ui_repaint();
+
+        let core = self.clone();
+        thread::spawn(move || {
+            let core_stage = core.clone();
+            let res = crate::replay::download_ffmpeg(move |stage| {
+                if let Ok(mut st) = core_stage.ffmpeg_download_stage.lock() {
+                    *st = Some(stage.to_string());
+                }
+                core_stage.request_ui_repaint();
+            });
+
+            if let Ok(mut st) = core.ffmpeg_download_stage.lock() {
+                *st = None;
+            }
+
+            match res {
+                Ok(_) => {
+                    let want_on = core
+                        .config
+                        .lock()
+                        .map(|c| c.replay_enabled)
+                        .unwrap_or(true);
+                    let start_err = if let Ok(mut r) = core.replay.lock() {
+                        r.refresh_ffmpeg();
+                        if want_on {
+                            r.start().err()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    core.post_update_tray_icon();
+                    if let Some(e) = start_err {
+                        core.notify("ffmpeg установлен, но буфер не стартовал", e);
+                    } else {
+                        core.notify("ffmpeg установлен", "Буфер отката готов к работе");
+                    }
+                }
+                Err(e) => core.notify("Ошибка загрузки ffmpeg", e),
+            }
+        });
+    }
+
+    fn request_ui_repaint(&self) {
+        if let Ok(g) = self.egui_ctx.lock() {
+            if let Some(ctx) = g.as_ref() {
+                ctx.request_repaint();
+            }
         }
     }
 

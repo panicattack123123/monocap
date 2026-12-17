@@ -14,7 +14,7 @@ Minimalist Windows utility in Rust combining NVENC/AMF/QSV instant replay (`OBS`
 ## Requirements
 
 - Windows 10 / 11
-- `ffmpeg.exe` (resolved from next to `monocap.exe`, `PATH`, ShareX, or Jellyfin)
+- `ffmpeg.exe` for instant replays (resolved from next to `monocap.exe`, `%APPDATA%\monocap\ffmpeg.exe`, `PATH`, ShareX, or Jellyfin — or downloaded in 1 click directly from the app UI). Screenshots work without `ffmpeg`.
 
 ## Build from Source
 

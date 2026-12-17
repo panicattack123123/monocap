@@ -59,12 +59,22 @@ impl ReplayParams {
     }
 }
 
+pub fn managed_ffmpeg_path() -> PathBuf {
+    env::var_os("APPDATA")
+        .map(|p| PathBuf::from(p).join("monocap").join("ffmpeg.exe"))
+        .unwrap_or_else(|| PathBuf::from("ffmpeg.exe"))
+}
+
 pub fn find_ffmpeg() -> Option<PathBuf> {
     if let Ok(exe) = env::current_exe() {
         let local = exe.with_file_name("ffmpeg.exe");
         if local.is_file() {
             return Some(local);
         }
+    }
+    let managed = managed_ffmpeg_path();
+    if managed.is_file() {
+        return Some(managed);
     }
     if let Some(paths) = env::var_os("PATH") {
         for dir in env::split_paths(&paths) {
@@ -81,6 +91,129 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
         let p = PathBuf::from(fallback);
         if p.is_file() {
             return Some(p);
+        }
+    }
+    None
+}
+
+const FFMPEG_URLS: &[&str] = &[
+    "https://github.com/ShareX/FFmpeg/releases/download/v8.1.1/ffmpeg-8.1.1-win-x64.zip",
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+];
+
+/// Downloads and extracts `ffmpeg.exe` into `%APPDATA%\monocap\ffmpeg.exe` using
+/// built-in Windows `curl.exe` and `tar.exe` (zero extra crates).
+pub fn download_ffmpeg(on_stage: impl Fn(&str)) -> Result<PathBuf, String> {
+    let dest = managed_ffmpeg_path();
+    let dest_dir = dest
+        .parent()
+        .ok_or_else(|| "Invalid APPDATA path".to_string())?;
+    fs::create_dir_all(dest_dir).map_err(|e| format!("Создать папку: {e}"))?;
+
+    let nonce = Local::now().timestamp_nanos_opt().unwrap_or(0);
+    let work_dir = env::temp_dir().join(format!("monocap_ffmpeg_{nonce}"));
+    let zip_path = work_dir.join("ffmpeg.zip");
+    let extract_dir = work_dir.join("out");
+    fs::create_dir_all(&extract_dir).map_err(|e| format!("Создать temp: {e}"))?;
+
+    let res = (|| -> Result<PathBuf, String> {
+        let mut downloaded = false;
+        let mut last_err = String::new();
+        for (i, url) in FFMPEG_URLS.iter().enumerate() {
+            on_stage(if i == 0 {
+                "Скачивание ffmpeg (~121 МБ)…"
+            } else {
+                "Скачивание с зеркала BtbN…"
+            });
+            let out = Command::new("curl.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "-fL",
+                    "--retry",
+                    "2",
+                    "--connect-timeout",
+                    "15",
+                    "-sS",
+                    "-o",
+                ])
+                .arg(&zip_path)
+                .arg(url)
+                .output()
+                .map_err(|e| format!("Запуск curl.exe: {e}"))?;
+            if out.status.success() && zip_path.is_file() {
+                downloaded = true;
+                break;
+            }
+            last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let _ = fs::remove_file(&zip_path);
+        }
+        if !downloaded {
+            return Err(if last_err.is_empty() {
+                "Не удалось скачать архив ffmpeg".to_string()
+            } else {
+                last_err
+            });
+        }
+
+        on_stage("Распаковка ffmpeg.exe…");
+        let tar_out = Command::new("tar.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-xf"])
+            .arg(&zip_path)
+            .args(["-C"])
+            .arg(&extract_dir)
+            .output()
+            .map_err(|e| format!("Запуск tar.exe: {e}"))?;
+        if !tar_out.status.success() {
+            return Err(format!(
+                "Распаковка не удалась: {}",
+                String::from_utf8_lossy(&tar_out.stderr).trim()
+            ));
+        }
+
+        let found = find_file_recursive(&extract_dir, "ffmpeg.exe", 4)
+            .ok_or_else(|| "ffmpeg.exe не найден внутри архива".to_string())?;
+
+        on_stage("Проверка ffmpeg.exe…");
+        let check = Command::new(&found)
+            .creation_flags(CREATE_NO_WINDOW)
+            .arg("-version")
+            .output()
+            .map_err(|e| format!("Проверка ffmpeg: {e}"))?;
+        if !check.status.success() {
+            return Err("Скачанный ffmpeg.exe не запускается".to_string());
+        }
+
+        let tmp_dest = dest.with_extension("exe.tmp");
+        fs::copy(&found, &tmp_dest).map_err(|e| format!("Копирование ffmpeg: {e}"))?;
+        if dest.exists() {
+            let _ = fs::remove_file(&dest);
+        }
+        fs::rename(&tmp_dest, &dest).map_err(|e| {
+            let _ = fs::remove_file(&tmp_dest);
+            format!("Установка ffmpeg: {e}")
+        })?;
+        Ok(dest)
+    })();
+
+    let _ = fs::remove_dir_all(&work_dir);
+    res
+}
+
+fn find_file_recursive(dir: &Path, target_lower: &str, max_depth: u8) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                if name.eq_ignore_ascii_case(target_lower) {
+                    return Some(p);
+                }
+            }
+        } else if max_depth > 0 && p.is_dir() {
+            if let Some(hit) = find_file_recursive(&p, target_lower, max_depth - 1) {
+                return Some(hit);
+            }
         }
     }
     None
@@ -364,6 +497,11 @@ impl ReplayEngine {
     }
 
     pub fn has_ffmpeg(&self) -> bool {
+        self.ffmpeg.is_some()
+    }
+
+    pub fn refresh_ffmpeg(&mut self) -> bool {
+        self.ffmpeg = find_ffmpeg();
         self.ffmpeg.is_some()
     }
 
@@ -1019,6 +1157,18 @@ mod tests {
         out.extend_from_slice(kind);
         out.extend_from_slice(payload);
         out
+    }
+
+    #[test]
+    fn find_file_recursive_locates_nested_ffmpeg() {
+        let root = env::temp_dir().join(format!("monocap_find_test_{}", std::process::id()));
+        let nested = root.join("ffmpeg-8.1").join("bin");
+        fs::create_dir_all(&nested).unwrap();
+        let target = nested.join("ffmpeg.exe");
+        fs::write(&target, b"stub").unwrap();
+        let found = find_file_recursive(&root, "ffmpeg.exe", 4);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(found, Some(target));
     }
 
     #[test]

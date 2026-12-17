@@ -413,8 +413,17 @@ impl MonocapApp {
             ui.add_space(6.0);
 
             let mb = st.bytes as f64 / (1024.0 * 1024.0);
-            let status_text = if !has_ff {
-                "ffmpeg.exe не найден".to_string()
+            let dl_stage = self
+                .core
+                .ffmpeg_download_stage
+                .lock()
+                .ok()
+                .and_then(|s| s.clone());
+
+            let status_text = if let Some(ref stage) = dl_stage {
+                stage.clone()
+            } else if !has_ff {
+                "ffmpeg.exe не найден (нужен только для откатов)".to_string()
             } else if st.saving {
                 "Сохранение отката…".to_string()
             } else if st.running {
@@ -462,27 +471,47 @@ impl MonocapApp {
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let save_enabled = st.running && st.seconds > 0 && !st.saving;
-                let save_btn = egui::Button::new(
-                    RichText::new(format!("Сохранить откат ({})", cfg.hk_replay.label()))
+                if !has_ff {
+                    let busy = dl_stage.is_some();
+                    let dl_btn = egui::Button::new(
+                        RichText::new(if busy {
+                            "Загрузка…"
+                        } else {
+                            "Скачать ffmpeg (~121 МБ)"
+                        })
                         .font(FontId::new(12.0, FontFamily::Proportional))
-                        .color(if save_enabled { BG_CANVAS } else { TEXT_MUTED }),
-                )
-                .fill(if save_enabled { TEXT_PRIMARY } else { BG_SURFACE })
-                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                .rounding(Rounding::same(7.0))
-                .min_size(Vec2::new(0.0, 30.0));
-                if ui.add_enabled(save_enabled, save_btn).clicked() {
-                    self.core.trigger_save_replay();
-                }
+                        .color(if busy { TEXT_MUTED } else { BG_CANVAS }),
+                    )
+                    .fill(if busy { BG_SURFACE } else { TEXT_PRIMARY })
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .rounding(Rounding::same(7.0))
+                    .min_size(Vec2::new(0.0, 30.0));
+                    if ui.add_enabled(!busy, dl_btn).clicked() {
+                        self.core.download_ffmpeg_async();
+                    }
+                } else {
+                    let save_enabled = st.running && st.seconds > 0 && !st.saving;
+                    let save_btn = egui::Button::new(
+                        RichText::new(format!("Сохранить откат ({})", cfg.hk_replay.label()))
+                            .font(FontId::new(12.0, FontFamily::Proportional))
+                            .color(if save_enabled { BG_CANVAS } else { TEXT_MUTED }),
+                    )
+                    .fill(if save_enabled { TEXT_PRIMARY } else { BG_SURFACE })
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .rounding(Rounding::same(7.0))
+                    .min_size(Vec2::new(0.0, 30.0));
+                    if ui.add_enabled(save_enabled, save_btn).clicked() {
+                        self.core.trigger_save_replay();
+                    }
 
-                if ui
-                    .add(secondary_btn(if st.running { "Стоп" } else { "Старт" }, 30.0))
-                    .clicked()
-                {
-                    self.core.toggle_replay();
-                    if let Ok(c) = self.core.config.lock() {
-                        self.draft.replay_enabled = c.replay_enabled;
+                    if ui
+                        .add(secondary_btn(if st.running { "Стоп" } else { "Старт" }, 30.0))
+                        .clicked()
+                    {
+                        self.core.toggle_replay();
+                        if let Ok(c) = self.core.config.lock() {
+                            self.draft.replay_enabled = c.replay_enabled;
+                        }
                     }
                 }
 

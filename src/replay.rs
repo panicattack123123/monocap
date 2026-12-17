@@ -27,6 +27,7 @@ use windows_sys::Win32::System::JobObjects::{
 use crate::audio::{AudioPipe, CaptureKind};
 use crate::config::AppConfig;
 use crate::display::{probe_hardware, resolve_display, DisplayTarget, VideoEncoder};
+use crate::screenshot::{exe_stem_for_hwnd, foreground_hwnd};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const FRAGMENT_SECS: usize = 2;
@@ -39,6 +40,8 @@ pub struct ReplayParams {
     pub fps: u32,
     pub display_name: String,
     pub record_mic: bool,
+    pub stretch_16_9: bool,
+    pub privacy_target_exe: String,
 }
 
 impl From<&AppConfig> for ReplayParams {
@@ -49,6 +52,8 @@ impl From<&AppConfig> for ReplayParams {
             fps: c.fps,
             display_name: c.display_name.clone(),
             record_mic: c.record_mic,
+            stretch_16_9: c.stretch_16_9,
+            privacy_target_exe: c.privacy_target_exe.clone(),
         }
     }
 }
@@ -269,6 +274,21 @@ impl Mp4RingBuffer {
         self.pending_moof = None;
     }
 
+    /// Starts a new `RunSegment` reusing the current `init` header so post-pause timestamps
+    /// normalize cleanly via `remux_segments_to_file` without `tfdt` gaps.
+    pub fn split_segment(&mut self) {
+        self.pending_moof = None;
+        if let Some(last) = self.segments.back() {
+            if !last.frags.is_empty() {
+                let init = Arc::clone(&last.init);
+                self.segments.push_back(RunSegment {
+                    init,
+                    frags: VecDeque::new(),
+                });
+            }
+        }
+    }
+
     pub fn push_box(&mut self, kind: [u8; 4], data: Vec<u8>) {
         match &kind {
             b"ftyp" => {
@@ -467,6 +487,7 @@ pub struct ReplayEngine {
     ffmpeg: Option<PathBuf>,
     params: ReplayParams,
     ring: Arc<Mutex<Mp4RingBuffer>>,
+    privacy_target: Arc<Mutex<String>>,
     encoder_label: Arc<Mutex<String>>,
     last_error: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
@@ -480,11 +501,13 @@ pub struct ReplayEngine {
 impl ReplayEngine {
     pub fn new(params: ReplayParams) -> Self {
         let max_frags = params.max_fragments();
+        let privacy_target = Arc::new(Mutex::new(params.privacy_target_exe.clone()));
         let hw = probe_hardware();
         Self {
             ffmpeg: find_ffmpeg(),
             params,
             ring: Arc::new(Mutex::new(Mp4RingBuffer::new(max_frags, MAX_BUFFER_BYTES))),
+            privacy_target,
             encoder_label: Arc::new(Mutex::new(hw.encoder.short_label().to_string())),
             last_error: Arc::new(Mutex::new(None)),
             stop: Arc::new(AtomicBool::new(true)),
@@ -534,9 +557,13 @@ impl ReplayEngine {
         let only_duration_changed = self.params.cqp == next.cqp
             && self.params.fps == next.fps
             && self.params.display_name == next.display_name
-            && self.params.record_mic == next.record_mic;
+            && self.params.record_mic == next.record_mic
+            && self.params.stretch_16_9 == next.stretch_16_9;
 
         self.params = next;
+        if let Ok(mut pt) = self.privacy_target.lock() {
+            *pt = self.params.privacy_target_exe.clone();
+        }
         if let Ok(mut r) = self.ring.lock() {
             r.set_max_fragments(self.params.max_fragments());
         }
@@ -564,6 +591,7 @@ impl ReplayEngine {
         }
 
         let ring = self.ring.clone();
+        let privacy_target = self.privacy_target.clone();
         let encoder_label = self.encoder_label.clone();
         let last_error = self.last_error.clone();
         let stop = self.stop.clone();
@@ -577,6 +605,7 @@ impl ReplayEngine {
                 ffmpeg,
                 params,
                 ring,
+                privacy_target,
                 encoder_label,
                 last_error,
                 stop,
@@ -646,11 +675,65 @@ impl Drop for ReplayEngine {
     }
 }
 
+struct PrivacyCache {
+    last_checked: Instant,
+    last_hwnd: isize,
+    last_stem: Option<String>,
+    last_paused: bool,
+}
+
+impl PrivacyCache {
+    fn new() -> Self {
+        Self {
+            last_checked: Instant::now() - Duration::from_secs(1),
+            last_hwnd: 0,
+            last_stem: None,
+            last_paused: false,
+        }
+    }
+
+    fn is_paused(&mut self, privacy_target: &Arc<Mutex<String>>) -> bool {
+        if self.last_checked.elapsed() < Duration::from_millis(200) {
+            return self.last_paused;
+        }
+        self.last_checked = Instant::now();
+
+        let raw = privacy_target
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.last_paused = false;
+            return false;
+        }
+        let target_stem =
+            if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".exe") {
+                &trimmed[..trimmed.len() - 4]
+            } else {
+                trimmed
+            };
+
+        let hwnd = foreground_hwnd();
+        if hwnd != self.last_hwnd {
+            self.last_hwnd = hwnd;
+            self.last_stem = exe_stem_for_hwnd(hwnd);
+        }
+        self.last_paused = !self
+            .last_stem
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case(target_stem))
+            .unwrap_or(false);
+        self.last_paused
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn supervisor_loop(
     ffmpeg: PathBuf,
     params: ReplayParams,
     ring: Arc<Mutex<Mp4RingBuffer>>,
+    privacy_target: Arc<Mutex<String>>,
     encoder_label: Arc<Mutex<String>>,
     last_error: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
@@ -678,6 +761,7 @@ fn supervisor_loop(
             hw.encoder
         };
         let zero_copy = !force_hwdownload
+            && !params.stretch_16_9
             && encoder == VideoEncoder::NvencHevc
             && display
                 .as_ref()
@@ -764,10 +848,13 @@ fn supervisor_loop(
         let mut splitter = BoxSplitter::new();
         let mut chunk = vec![0u8; 64 * 1024];
         let mut got_fragment = false;
+        let mut skipped_during_pause = false;
+        let mut privacy_cache = PrivacyCache::new();
         loop {
             match stdout.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
+                    let paused = privacy_cache.is_paused(&privacy_target);
                     let parse_res = splitter.feed(&chunk[..n], |kind, data| {
                         if &kind == b"mdat" && !got_fragment {
                             got_fragment = true;
@@ -776,7 +863,15 @@ fn supervisor_loop(
                                 *e = None;
                             }
                         }
+                        if paused && (&kind == b"moof" || &kind == b"mdat") {
+                            skipped_during_pause = true;
+                            return;
+                        }
                         if let Ok(mut r) = ring.lock() {
+                            if skipped_during_pause && (&kind == b"moof" || &kind == b"mdat") {
+                                r.split_segment();
+                                skipped_during_pause = false;
+                            }
                             r.push_box(kind, data);
                         }
                     });
@@ -814,9 +909,17 @@ fn supervisor_loop(
             .to_string();
         set_err(&last_error, last_line);
 
-        if lower.contains("access denied") {
+        let is_dxgi_transient = lower.contains("access lost")
+            || lower.contains("887a0026")
+            || lower.contains("cannot duplicate")
+            || lower.contains("access denied")
+            || lower.contains("80070005");
+        if lower.contains("access denied") || lower.contains("80070005") {
             // Lock screen (Win+L) or UAC prompt: keep existing RAM segments intact and retry quietly.
-            sleep_interruptible(&stop, Duration::from_secs(2));
+            sleep_interruptible(&stop, Duration::from_millis(1500));
+        } else if is_dxgi_transient {
+            // Alt+Tab / fullscreen mode switch before first fragment: retry quickly without degrading encoder.
+            sleep_interruptible(&stop, Duration::from_millis(200));
         } else if !got_fragment && started_at.elapsed() < Duration::from_secs(5) {
             quick_failures += 1;
             if !force_hwdownload && quick_failures == 1 {
@@ -832,7 +935,7 @@ fn supervisor_loop(
             sleep_interruptible(&stop, Duration::from_secs(2));
         } else {
             // Normal recovery after Alt+Tab / fullscreen mode switch (keeps prior compatible segments).
-            sleep_interruptible(&stop, Duration::from_millis(450));
+            sleep_interruptible(&stop, Duration::from_millis(150));
         }
     }
 }
@@ -878,8 +981,17 @@ fn build_capture_command(
     let gop = (params.fps * FRAGMENT_SECS as u32).to_string();
     let qp = params.cqp.to_string();
     let dda = format!("ddagrab=output_idx={output_idx}:framerate={}:draw_mouse=1", params.fps);
+    // shortcut: scale_d3d11 fails with E_INVALIDARG (80070057) on ddagrab frames and d3d11va->cuda hwmap
+    // is unimplemented in FFmpeg; hwdownload+scale guarantees true 16:9 pixels for Discord/Telegram.
     let v_filter = if zero_copy {
         format!("{dda}[v]")
+    } else if params.stretch_16_9 {
+        let scale = "scale=trunc(ih*16/9/2)*2:ih:flags=bilinear,setsar=1";
+        if encoder == VideoEncoder::X264 {
+            format!("{dda},hwdownload,format=bgra,{scale},format=yuv420p[v]")
+        } else {
+            format!("{dda},hwdownload,format=bgra,{scale}[v]")
+        }
     } else if encoder == VideoEncoder::X264 {
         format!("{dda},hwdownload,format=bgra,format=yuv420p[v]")
     } else {
@@ -887,16 +999,19 @@ fn build_capture_command(
     };
 
     if mic_pipe.is_some() {
-        let fc = format!("{v_filter};[0:a][1:a]amix=inputs=2:duration=longest:normalize=0[amix]");
+        let fc = format!(
+            "{v_filter};[0:a]aresample=async=1:first_pts=0,asplit=2[a0_mix][a0_out];[1:a]aresample=async=1:first_pts=0,asplit=2[a1_mix][a1_out];[a0_mix][a1_mix]amix=inputs=2:duration=longest:normalize=0[amix]"
+        );
         cmd.args([
             "-filter_complex", &fc,
             "-map", "[v]",
             "-map", "[amix]",
-            "-map", "0:a",
-            "-map", "1:a",
+            "-map", "[a0_out]",
+            "-map", "[a1_out]",
         ]);
     } else {
-        cmd.args(["-filter_complex", &v_filter, "-map", "[v]", "-map", "0:a"]);
+        let fc = format!("{v_filter};[0:a]aresample=async=1:first_pts=0[a0_out]");
+        cmd.args(["-filter_complex", &fc, "-map", "[v]", "-map", "[a0_out]"]);
     }
 
     match encoder {

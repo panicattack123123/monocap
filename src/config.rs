@@ -87,79 +87,6 @@ pub fn vk_name(vk: u32) -> String {
     }
 }
 
-pub fn egui_key_to_vk(key: egui::Key) -> Option<u32> {
-    use egui::Key;
-    Some(match key {
-        Key::A => b'A' as u32,
-        Key::B => b'B' as u32,
-        Key::C => b'C' as u32,
-        Key::D => b'D' as u32,
-        Key::E => b'E' as u32,
-        Key::F => b'F' as u32,
-        Key::G => b'G' as u32,
-        Key::H => b'H' as u32,
-        Key::I => b'I' as u32,
-        Key::J => b'J' as u32,
-        Key::K => b'K' as u32,
-        Key::L => b'L' as u32,
-        Key::M => b'M' as u32,
-        Key::N => b'N' as u32,
-        Key::O => b'O' as u32,
-        Key::P => b'P' as u32,
-        Key::Q => b'Q' as u32,
-        Key::R => b'R' as u32,
-        Key::S => b'S' as u32,
-        Key::T => b'T' as u32,
-        Key::U => b'U' as u32,
-        Key::V => b'V' as u32,
-        Key::W => b'W' as u32,
-        Key::X => b'X' as u32,
-        Key::Y => b'Y' as u32,
-        Key::Z => b'Z' as u32,
-        Key::Num0 => b'0' as u32,
-        Key::Num1 => b'1' as u32,
-        Key::Num2 => b'2' as u32,
-        Key::Num3 => b'3' as u32,
-        Key::Num4 => b'4' as u32,
-        Key::Num5 => b'5' as u32,
-        Key::Num6 => b'6' as u32,
-        Key::Num7 => b'7' as u32,
-        Key::Num8 => b'8' as u32,
-        Key::Num9 => b'9' as u32,
-        Key::F1 => 0x70,
-        Key::F2 => 0x71,
-        Key::F3 => 0x72,
-        Key::F4 => 0x73,
-        Key::F5 => 0x74,
-        Key::F6 => 0x75,
-        Key::F7 => 0x76,
-        Key::F8 => 0x77,
-        Key::F9 => 0x78,
-        Key::F10 => 0x79,
-        Key::F11 => 0x7A,
-        Key::F12 => 0x7B,
-        Key::OpenBracket => 0xDB,
-        Key::CloseBracket => 0xDD,
-        Key::Backslash => 0xDC,
-        Key::Semicolon => 0xBA,
-        Key::Quote => 0xDE,
-        Key::Comma => 0xBC,
-        Key::Period => 0xBE,
-        Key::Slash => 0xBF,
-        Key::Minus => 0xBD,
-        Key::Equals => 0xBB,
-        Key::Backtick => 0xC0,
-        Key::Space => 0x20,
-        Key::Insert => 0x2D,
-        Key::Delete => 0x2E,
-        Key::Home => 0x24,
-        Key::End => 0x23,
-        Key::PageUp => 0x21,
-        Key::PageDown => 0x22,
-        _ => return None,
-    })
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -169,6 +96,10 @@ pub struct AppConfig {
     pub fps: u32,
     pub display_name: String,
     pub record_mic: bool,
+    #[serde(default)]
+    pub stretch_16_9: bool,
+    #[serde(default)]
+    pub privacy_target_exe: String,
     pub clips_dir: String,
     pub save_png: bool,
     pub screenshots_dir: String,
@@ -188,6 +119,8 @@ impl Default for AppConfig {
             fps: 60,
             display_name: String::new(),
             record_mic: true,
+            stretch_16_9: false,
+            privacy_target_exe: String::new(),
             clips_dir: default_clips_dir().to_string_lossy().into_owned(),
             save_png: true,
             screenshots_dir: default_screenshots_dir().to_string_lossy().into_owned(),
@@ -273,6 +206,8 @@ impl AppConfig {
             || self.fps != other.fps
             || self.display_name != other.display_name
             || self.record_mic != other.record_mic
+            || self.stretch_16_9 != other.stretch_16_9
+            || self.privacy_target_exe != other.privacy_target_exe
     }
 
     pub fn hotkeys_differ(&self, other: &Self) -> bool {

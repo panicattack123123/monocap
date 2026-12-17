@@ -16,11 +16,11 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, GetDC, GetMonitorInfoW,
-    GetStockObject, InvalidateRect, MonitorFromPoint, ReleaseDC, SelectObject, SetBkMode,
-    SetTextColor, TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
-    HBRUSH, HDC, HFONT, HGDIOBJ, HOLLOW_BRUSH, HPEN, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, GdiFlush, GetDC,
+    GetMonitorInfoW, GetStockObject, InvalidateRect, MonitorFromPoint, ReleaseDC, RoundRect,
+    SelectObject, SetBkMode, SetTextColor, TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HOLLOW_BRUSH, HPEN, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -32,16 +32,24 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_SHIFT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, IDC_CROSS,
-    MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW,
-    WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowThreadProcessId, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW,
+    GWLP_USERDATA, HCURSOR, IDC_ARROW, IDC_CROSS, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, WM_CREATE, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     WS_VISIBLE,
+};
+
+use crate::annotate::{
+    draw_arrow_aa, draw_ellipse_aa, draw_filled_circle_aa, draw_segment_aa,
+    rasterize_annotations_into_bgra, AnnotColor, AnnotTool, Annotation,
 };
 
 const CF_DIB: u32 = 8;
@@ -227,6 +235,167 @@ fn capture_rect(x: i32, y: i32, w: i32, h: i32) -> Result<ImageBgra, String> {
     if w <= 0 || h <= 0 {
         return Err("Empty capture area".to_string());
     }
+    if let Some(img) = try_capture_rect_dxgi(x, y, w, h) {
+        return Ok(img);
+    }
+    capture_rect_gdi(x, y, w, h)
+}
+
+fn try_capture_rect_dxgi(x: i32, y: i32, w: i32, h: i32) -> Option<ImageBgra> {
+    use windows::core::Interface;
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
+        IDXGIResource, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    };
+
+    struct FrameGuard<'a>(&'a IDXGIOutputDuplication);
+    impl Drop for FrameGuard<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self.0.ReleaseFrame();
+            }
+        }
+    }
+
+    struct MapGuard<'a>(&'a ID3D11DeviceContext, &'a ID3D11Texture2D);
+    impl Drop for MapGuard<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                self.0.Unmap(self.1, 0);
+            }
+        }
+    }
+
+    unsafe {
+        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+        let mut adapter_idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
+            let mut output_idx = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(output_idx) {
+                if let Ok(od) = output.GetDesc() {
+                    let r = od.DesktopCoordinates;
+                    if od.AttachedToDesktop.as_bool()
+                        && x >= r.left
+                        && y >= r.top
+                        && x + w <= r.right
+                        && y + h <= r.bottom
+                    {
+                        let dxgi_adapter: IDXGIAdapter = adapter.cast().ok()?;
+                        let output1: IDXGIOutput1 = output.cast().ok()?;
+                        let mut device: Option<ID3D11Device> = None;
+                        let mut context: Option<ID3D11DeviceContext> = None;
+                        D3D11CreateDevice(
+                            &dxgi_adapter,
+                            D3D_DRIVER_TYPE_UNKNOWN,
+                            HMODULE::default(),
+                            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                            None,
+                            D3D11_SDK_VERSION,
+                            Some(&mut device),
+                            None,
+                            Some(&mut context),
+                        )
+                        .ok()?;
+                        let device = device?;
+                        let context = context?;
+                        let dupl = output1.DuplicateOutput(&device).ok()?;
+
+                        for timeout_ms in [10u32, 25u32] {
+                            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+                            let mut res: Option<IDXGIResource> = None;
+                            match dupl.AcquireNextFrame(timeout_ms, &mut info, &mut res) {
+                                Ok(()) => {
+                                    let _frame_guard = FrameGuard(&dupl);
+                                    if info.AccumulatedFrames == 0 {
+                                        continue;
+                                    }
+                                    let tex: ID3D11Texture2D = res?.cast().ok()?;
+                                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                                    tex.GetDesc(&mut desc);
+                                    if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                                        return None;
+                                    }
+                                    let staging_desc = D3D11_TEXTURE2D_DESC {
+                                        Width: desc.Width,
+                                        Height: desc.Height,
+                                        MipLevels: 1,
+                                        ArraySize: 1,
+                                        Format: desc.Format,
+                                        SampleDesc: DXGI_SAMPLE_DESC {
+                                            Count: 1,
+                                            Quality: 0,
+                                        },
+                                        Usage: D3D11_USAGE_STAGING,
+                                        BindFlags: 0,
+                                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                                        MiscFlags: 0,
+                                    };
+                                    let mut staging: Option<ID3D11Texture2D> = None;
+                                    device
+                                        .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                                        .ok()?;
+                                    let staging = staging?;
+                                    context.CopyResource(&staging, &tex);
+
+                                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                                    context
+                                        .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                                        .ok()?;
+                                    let _map_guard = MapGuard(&context, &staging);
+
+                                    let off_x = (x - r.left) as usize;
+                                    let off_y = (y - r.top) as usize;
+                                    let uw = w as usize;
+                                    let uh = h as usize;
+                                    let pitch = mapped.RowPitch as usize;
+                                    let row_bytes = uw * 4;
+                                    if off_x * 4 + row_bytes > pitch
+                                        || off_y + uh > desc.Height as usize
+                                    {
+                                        return None;
+                                    }
+
+                                    let mut bgra = vec![0u8; row_bytes * uh];
+                                    let src_base = mapped.pData as *const u8;
+                                    for row in 0..uh {
+                                        let src = std::slice::from_raw_parts(
+                                            src_base.add((off_y + row) * pitch + off_x * 4),
+                                            row_bytes,
+                                        );
+                                        bgra[row * row_bytes..(row + 1) * row_bytes]
+                                            .copy_from_slice(src);
+                                    }
+
+                                    return Some(ImageBgra {
+                                        width: w as u32,
+                                        height: h as u32,
+                                        bgra,
+                                    });
+                                }
+                                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return None,
+                                Err(_) => return None,
+                            }
+                        }
+                        return None;
+                    }
+                }
+                output_idx += 1;
+            }
+            adapter_idx += 1;
+        }
+        None
+    }
+}
+
+fn capture_rect_gdi(x: i32, y: i32, w: i32, h: i32) -> Result<ImageBgra, String> {
     unsafe {
         let screen_dc = GetDC(null_mut());
         if screen_dc.is_null() {
@@ -430,46 +599,69 @@ fn save_png(img: &ImageBgra, dir: &Path, prefix: &str) -> Result<SavedShot, Stri
     })
 }
 
-fn foreground_process_name() -> String {
+pub fn foreground_hwnd() -> isize {
+    unsafe { GetForegroundWindow() as isize }
+}
+
+pub fn exe_stem_for_hwnd(raw_hwnd: isize) -> Option<String> {
+    if raw_hwnd == 0 {
+        return None;
+    }
     unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
-            return "Screenshot".to_string();
-        }
+        let hwnd = raw_hwnd as HWND;
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
         if pid == 0 {
-            return "Screenshot".to_string();
+            return None;
         }
         let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if hproc.is_null() {
-            return "Screenshot".to_string();
+            return None;
         }
         let mut buf = [0u16; 512];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut len);
         CloseHandle(hproc);
         if ok == 0 || len == 0 {
-            return "Screenshot".to_string();
+            return None;
         }
         let full = String::from_utf16_lossy(&buf[..len as usize]);
-        let stem = PathBuf::from(full)
+        PathBuf::from(full)
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("Screenshot")
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .take(32)
-            .collect::<String>();
-        if stem.is_empty() {
-            "Screenshot".to_string()
-        } else {
-            stem
-        }
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
     }
 }
 
-// --- Native Win32 frozen-screen region selection overlay ---
+fn foreground_process_name() -> String {
+    let stem = exe_stem_for_hwnd(foreground_hwnd())
+        .unwrap_or_else(|| "Screenshot".to_string())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(32)
+        .collect::<String>();
+    if stem.is_empty() {
+        "Screenshot".to_string()
+    } else {
+        stem
+    }
+}
+
+// --- Native Win32 frozen-screen region selection & annotation overlay ---
+
+const BAR_W: i32 = 471;
+const BAR_H: i32 = 38;
+
+#[derive(Clone, Copy)]
+enum ToolbarAction {
+    Tool(AnnotTool),
+    Color(AnnotColor),
+    Width(f32),
+    Undo,
+    Clear,
+    Cancel,
+}
 
 struct OverlayState {
     w: i32,
@@ -483,9 +675,19 @@ struct OverlayState {
     back_dc: HDC,
     back_bmp: HBITMAP,
     back_old: HGDIOBJ,
+    back_bits: *mut u8,
     border_pen: HPEN,
     badge_brush: HBRUSH,
     badge_font: HFONT,
+    toolbar_rect: RECT,
+    tool: AnnotTool,
+    color: AnnotColor,
+    stroke_width: f32,
+    annotations: Vec<Annotation>,
+    freehand_pts: Vec<(f32, f32)>,
+    hover_btn: Option<usize>,
+    cursor_cross: HCURSOR,
+    cursor_arrow: HCURSOR,
     dragging: bool,
     start_x: i32,
     start_y: i32,
@@ -516,6 +718,67 @@ impl Drop for OverlayState {
     }
 }
 
+fn toolbar_rect_for_cursor_monitor(vx: i32, vy: i32, vw: i32, vh: i32) -> RECT {
+    let (mon_x, mon_y, mon_w) = unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) != 0 {
+            let r = mi.rcMonitor;
+            (r.left - vx, r.top - vy, (r.right - r.left).max(BAR_W))
+        } else {
+            (0, 0, vw)
+        }
+    };
+    let left = (mon_x + (mon_w - BAR_W) / 2).clamp(0, (vw - BAR_W).max(0));
+    let top = (mon_y + 14).clamp(0, (vh - BAR_H).max(0));
+    RECT {
+        left,
+        top,
+        right: left + BAR_W,
+        bottom: top + BAR_H,
+    }
+}
+
+fn toolbar_buttons(bar: RECT) -> [(RECT, ToolbarAction); 14] {
+    let y0 = bar.top + 5;
+    let y1 = y0 + 28;
+    let mut x = bar.left + 6;
+    let mut mk = |gap: i32, act: ToolbarAction| {
+        let r = RECT {
+            left: x,
+            top: y0,
+            right: x + 28,
+            bottom: y1,
+        };
+        x += 28 + gap;
+        (r, act)
+    };
+
+    [
+        mk(4, ToolbarAction::Tool(AnnotTool::Select)),
+        mk(4, ToolbarAction::Tool(AnnotTool::Arrow)),
+        mk(4, ToolbarAction::Tool(AnnotTool::Ellipse)),
+        mk(9, ToolbarAction::Tool(AnnotTool::Freehand)),
+        mk(4, ToolbarAction::Color(AnnotColor::Red)),
+        mk(4, ToolbarAction::Color(AnnotColor::Yellow)),
+        mk(4, ToolbarAction::Color(AnnotColor::Green)),
+        mk(9, ToolbarAction::Color(AnnotColor::White)),
+        mk(4, ToolbarAction::Width(2.0)),
+        mk(4, ToolbarAction::Width(4.0)),
+        mk(9, ToolbarAction::Width(6.0)),
+        mk(4, ToolbarAction::Undo),
+        mk(4, ToolbarAction::Clear),
+        mk(0, ToolbarAction::Cancel),
+    ]
+}
+
+fn pt_in_rect(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
 fn run_region_overlay() -> Result<Option<ImageBgra>, String> {
     let (vx, vy, vw, vh) = virtual_desktop_rect();
     let frozen = capture_rect(vx, vy, vw, vh)?;
@@ -528,10 +791,10 @@ fn run_region_overlay() -> Result<Option<ImageBgra>, String> {
 
         let (bright_bmp, bright_bits) = create_topdown_dib(bright_dc, vw, vh);
         let (dim_bmp, dim_bits) = create_topdown_dib(dim_dc, vw, vh);
-        let (back_bmp, _) = create_topdown_dib(back_dc, vw, vh);
+        let (back_bmp, back_bits) = create_topdown_dib(back_dc, vw, vh);
         ReleaseDC(null_mut(), screen_dc);
 
-        if bright_bmp.is_null() || dim_bmp.is_null() || back_bmp.is_null() {
+        if bright_bmp.is_null() || dim_bmp.is_null() || back_bmp.is_null() || back_bits.is_null() {
             return Err("Failed to allocate overlay bitmaps".to_string());
         }
 
@@ -550,7 +813,7 @@ fn run_region_overlay() -> Result<Option<ImageBgra>, String> {
 
         let font_name: Vec<u16> = "Consolas\0".encode_utf16().collect();
         let badge_font = CreateFontW(
-            15,
+            14,
             0,
             0,
             0,
@@ -578,9 +841,19 @@ fn run_region_overlay() -> Result<Option<ImageBgra>, String> {
             back_dc,
             back_bmp,
             back_old,
+            back_bits,
             border_pen: CreatePen(PS_SOLID, 1, 0x00FF_FFFF),
             badge_brush: CreateSolidBrush(0x0014_1414),
             badge_font,
+            toolbar_rect: toolbar_rect_for_cursor_monitor(vx, vy, vw, vh),
+            tool: AnnotTool::Select,
+            color: AnnotColor::Red,
+            stroke_width: 4.0,
+            annotations: Vec::new(),
+            freehand_pts: Vec::new(),
+            hover_btn: None,
+            cursor_cross: LoadCursorW(null_mut(), IDC_CROSS),
+            cursor_arrow: LoadCursorW(null_mut(), IDC_ARROW),
             dragging: false,
             start_x: 0,
             start_y: 0,
@@ -598,7 +871,7 @@ fn run_region_overlay() -> Result<Option<ImageBgra>, String> {
             cbWndExtra: 0,
             hInstance: hinst,
             hIcon: null_mut(),
-            hCursor: LoadCursorW(null_mut(), IDC_CROSS),
+            hCursor: state.cursor_cross,
             hbrBackground: null_mut(),
             lpszMenuName: null(),
             lpszClassName: cls_name.as_ptr(),
@@ -633,9 +906,20 @@ fn run_region_overlay() -> Result<Option<ImageBgra>, String> {
             DispatchMessageW(&msg);
         }
 
-        Ok(state
+        let mut cropped = state
             .result_rect
-            .and_then(|(x, y, w, h)| frozen.crop(x, y, w, h)))
+            .and_then(|(x, y, w, h)| frozen.crop(x, y, w, h));
+        if let (Some((cx, cy, _, _)), Some(ref mut img)) = (state.result_rect, cropped.as_mut()) {
+            rasterize_annotations_into_bgra(
+                &mut img.bgra,
+                img.width,
+                img.height,
+                cx as i32,
+                cy as i32,
+                &state.annotations,
+            );
+        }
+        Ok(cropped)
     }
 }
 
@@ -645,6 +929,225 @@ fn normalized_rect(x0: i32, y0: i32, x1: i32, y1: i32, max_w: i32, max_h: i32) -
     let right = x0.max(x1).clamp(0, max_w);
     let bottom = y0.max(y1).clamp(0, max_h);
     (left, top, right - left, bottom - top)
+}
+
+unsafe fn ellipse_end_with_shift(x0: i32, y0: i32, x1: i32, y1: i32) -> (i32, i32) {
+    if (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) == 0 {
+        return (x1, y1);
+    }
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let side = dx.abs().max(dy.abs());
+    (
+        x0 + if dx >= 0 { side } else { -side },
+        y0 + if dy >= 0 { side } else { -side },
+    )
+}
+
+unsafe fn build_preview_annotation(st: &OverlayState) -> Option<Annotation> {
+    if !st.dragging {
+        return None;
+    }
+    match st.tool {
+        AnnotTool::Select => None,
+        AnnotTool::Arrow => Some(Annotation::Arrow {
+            x0: st.start_x as f32,
+            y0: st.start_y as f32,
+            x1: st.cur_x as f32,
+            y1: st.cur_y as f32,
+            color: st.color,
+            width: st.stroke_width,
+        }),
+        AnnotTool::Ellipse => {
+            let (ex1, ey1) = ellipse_end_with_shift(st.start_x, st.start_y, st.cur_x, st.cur_y);
+            Some(Annotation::Ellipse {
+                x0: st.start_x as f32,
+                y0: st.start_y as f32,
+                x1: ex1 as f32,
+                y1: ey1 as f32,
+                color: st.color,
+                width: st.stroke_width,
+            })
+        }
+        AnnotTool::Freehand => {
+            if st.freehand_pts.is_empty() {
+                None
+            } else {
+                Some(Annotation::Freehand {
+                    points: st.freehand_pts.clone(),
+                    color: st.color,
+                    width: st.stroke_width,
+                })
+            }
+        }
+    }
+}
+
+unsafe fn handle_toolbar_click(hwnd: HWND, st: &mut OverlayState, x: i32, y: i32) {
+    for (r, act) in toolbar_buttons(st.toolbar_rect) {
+        if pt_in_rect(&r, x, y) {
+            match act {
+                ToolbarAction::Tool(t) => st.tool = t,
+                ToolbarAction::Color(c) => st.color = c,
+                ToolbarAction::Width(w) => st.stroke_width = w,
+                ToolbarAction::Undo => {
+                    st.annotations.pop();
+                }
+                ToolbarAction::Clear => {
+                    st.annotations.clear();
+                }
+                ToolbarAction::Cancel => {
+                    st.result_rect = None;
+                    DestroyWindow(hwnd);
+                    return;
+                }
+            }
+            InvalidateRect(hwnd, null(), 0);
+            return;
+        }
+    }
+}
+
+unsafe fn draw_toolbar_bg(hdc: HDC, st: &OverlayState) {
+    let r = st.toolbar_rect;
+    let bg_pen = CreatePen(PS_SOLID, 1, 0x0024_2424);
+    let bg_brush = CreateSolidBrush(0x000A_0A0A);
+    let old_pen = SelectObject(hdc, bg_pen);
+    let old_brush = SelectObject(hdc, bg_brush);
+    RoundRect(hdc, r.left, r.top, r.right, r.bottom, 10, 10);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(bg_brush);
+    DeleteObject(bg_pen);
+
+    let buttons = toolbar_buttons(r);
+    let div_brush = CreateSolidBrush(0x0024_2424);
+    for sep_idx in [3usize, 7, 10] {
+        let sx = buttons[sep_idx].0.right + 4;
+        let sep = RECT {
+            left: sx,
+            top: r.top + 8,
+            right: sx + 1,
+            bottom: r.bottom - 8,
+        };
+        FillRect(hdc, &sep, div_brush);
+    }
+    DeleteObject(div_brush);
+
+    for (idx, (br, act)) in buttons.iter().enumerate() {
+        let selected = match act {
+            ToolbarAction::Tool(t) => st.tool == *t,
+            ToolbarAction::Width(w) => (st.stroke_width - *w).abs() < 0.1,
+            _ => false,
+        };
+        let hovered = st.hover_btn == Some(idx);
+
+        let fill_col = if selected {
+            0x00F0_F0F0
+        } else if hovered {
+            0x0022_2222
+        } else {
+            0x0014_1414
+        };
+        let stroke_col = if selected { 0x00F0_F0F0 } else { 0x0024_2424 };
+        let pen = CreatePen(PS_SOLID, 1, stroke_col);
+        let brush = CreateSolidBrush(fill_col);
+        let op = SelectObject(hdc, pen);
+        let ob = SelectObject(hdc, brush);
+        RoundRect(hdc, br.left, br.top, br.right, br.bottom, 7, 7);
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        DeleteObject(brush);
+        DeleteObject(pen);
+    }
+}
+
+fn draw_toolbar_icons(bgra: &mut [u8], buf_w: u32, buf_h: u32, st: &OverlayState) {
+    let buttons = toolbar_buttons(st.toolbar_rect);
+    for (br, act) in buttons {
+        let cx = (br.left + br.right) as f32 * 0.5;
+        let cy = (br.top + br.bottom) as f32 * 0.5;
+        let selected = match act {
+            ToolbarAction::Tool(t) => st.tool == t,
+            ToolbarAction::Width(w) => (st.stroke_width - w).abs() < 0.1,
+            _ => false,
+        };
+        let fg = if selected { [10, 10, 10] } else { [232, 232, 232] };
+
+        match act {
+            ToolbarAction::Tool(AnnotTool::Select) => {
+                // Cropper corner brackets
+                let d = 6.5;
+                let a = 4.2;
+                let r = 0.85;
+                draw_segment_aa(bgra, buf_w, buf_h, cx - d, cy - d, cx - d + a, cy - d, fg, r);
+                draw_segment_aa(bgra, buf_w, buf_h, cx - d, cy - d, cx - d, cy - d + a, fg, r);
+                draw_segment_aa(bgra, buf_w, buf_h, cx + d, cy - d, cx + d - a, cy - d, fg, r);
+                draw_segment_aa(bgra, buf_w, buf_h, cx + d, cy - d, cx + d, cy - d + a, fg, r);
+                draw_segment_aa(bgra, buf_w, buf_h, cx - d, cy + d, cx - d + a, cy + d, fg, r);
+                draw_segment_aa(bgra, buf_w, buf_h, cx - d, cy + d, cx - d, cy + d - a, fg, r);
+                draw_segment_aa(bgra, buf_w, buf_h, cx + d, cy + d, cx + d - a, cy + d, fg, r);
+                draw_segment_aa(bgra, buf_w, buf_h, cx + d, cy + d, cx + d, cy + d - a, fg, r);
+            }
+            ToolbarAction::Tool(AnnotTool::Arrow) => {
+                draw_arrow_aa(bgra, buf_w, buf_h, cx - 6.0, cy + 6.0, cx + 6.0, cy - 6.0, fg, 1.9);
+            }
+            ToolbarAction::Tool(AnnotTool::Ellipse) => {
+                draw_ellipse_aa(bgra, buf_w, buf_h, cx - 6.5, cy - 6.5, cx + 6.5, cy + 6.5, fg, 1.8);
+            }
+            ToolbarAction::Tool(AnnotTool::Freehand) => {
+                let pts = [
+                    (cx - 6.5, cy + 3.5),
+                    (cx - 2.5, cy - 4.0),
+                    (cx + 2.0, cy + 3.5),
+                    (cx + 6.5, cy - 3.5),
+                ];
+                for w in pts.windows(2) {
+                    draw_segment_aa(bgra, buf_w, buf_h, w[0].0, w[0].1, w[1].0, w[1].1, fg, 0.95);
+                }
+            }
+            ToolbarAction::Color(c) => {
+                draw_filled_circle_aa(bgra, buf_w, buf_h, cx, cy, 6.2, c.rgb());
+                if st.color == c {
+                    draw_ellipse_aa(
+                        bgra,
+                        buf_w,
+                        buf_h,
+                        cx - 8.5,
+                        cy - 8.5,
+                        cx + 8.5,
+                        cy + 8.5,
+                        [240, 240, 240],
+                        1.5,
+                    );
+                }
+            }
+            ToolbarAction::Width(w) => {
+                let rad = if w < 3.0 {
+                    2.0
+                } else if w < 5.0 {
+                    3.6
+                } else {
+                    5.4
+                };
+                draw_filled_circle_aa(bgra, buf_w, buf_h, cx, cy, rad, fg);
+            }
+            ToolbarAction::Undo => {
+                // Curved-style undo arrow pointing left
+                draw_segment_aa(bgra, buf_w, buf_h, cx + 5.0, cy + 4.5, cx + 5.0, cy - 1.5, fg, 0.9);
+                draw_arrow_aa(bgra, buf_w, buf_h, cx + 5.0, cy - 1.5, cx - 6.0, cy - 1.5, fg, 1.8);
+            }
+            ToolbarAction::Clear => {
+                // Prohibit / clear symbol
+                draw_ellipse_aa(bgra, buf_w, buf_h, cx - 6.0, cy - 6.0, cx + 6.0, cy + 6.0, fg, 1.6);
+                draw_segment_aa(bgra, buf_w, buf_h, cx - 4.0, cy + 4.0, cx + 4.0, cy - 4.0, fg, 0.85);
+            }
+            ToolbarAction::Cancel => {
+                draw_segment_aa(bgra, buf_w, buf_h, cx - 4.8, cy - 4.8, cx + 4.8, cy + 4.8, fg, 0.95);
+                draw_segment_aa(bgra, buf_w, buf_h, cx + 4.8, cy - 4.8, cx - 4.8, cy + 4.8, fg, 0.95);
+            }
+        }
+    }
 }
 
 unsafe extern "system" fn overlay_wndproc(
@@ -671,21 +1174,72 @@ unsafe extern "system" fn overlay_wndproc(
             0
         }
         WM_ERASEBKGND => 1,
+        WM_SETCURSOR => {
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            let mut client_pt = pt;
+            windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut client_pt);
+            let cur = if !st.dragging && pt_in_rect(&st.toolbar_rect, client_pt.x, client_pt.y) {
+                st.cursor_arrow
+            } else {
+                st.cursor_cross
+            };
+            SetCursor(cur);
+            1
+        }
         WM_LBUTTONDOWN => {
+            let x = (lparam as i16) as i32;
+            let y = ((lparam >> 16) as i16) as i32;
+            if pt_in_rect(&st.toolbar_rect, x, y) {
+                handle_toolbar_click(hwnd, st, x, y);
+                return 0;
+            }
             st.dragging = true;
-            st.start_x = (lparam as i16) as i32;
-            st.start_y = ((lparam >> 16) as i16) as i32;
-            st.cur_x = st.start_x;
-            st.cur_y = st.start_y;
+            st.start_x = x;
+            st.start_y = y;
+            st.cur_x = x;
+            st.cur_y = y;
+            if st.tool == AnnotTool::Freehand {
+                st.freehand_pts.clear();
+                st.freehand_pts.push((x as f32, y as f32));
+            }
             SetCapture(hwnd);
             InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_MOUSEMOVE => {
+            let x = (lparam as i16) as i32;
+            let y = ((lparam >> 16) as i16) as i32;
             if st.dragging {
-                st.cur_x = (lparam as i16) as i32;
-                st.cur_y = ((lparam >> 16) as i16) as i32;
+                st.cur_x = x;
+                st.cur_y = y;
+                if st.tool == AnnotTool::Freehand {
+                    let push = st
+                        .freehand_pts
+                        .last()
+                        .map(|(lx, ly)| {
+                            let dx = x as f32 - *lx;
+                            let dy = y as f32 - *ly;
+                            dx * dx + dy * dy >= 4.0
+                        })
+                        .unwrap_or(true);
+                    if push {
+                        st.freehand_pts.push((x as f32, y as f32));
+                    }
+                }
                 InvalidateRect(hwnd, null(), 0);
+            } else {
+                let next_hover = if pt_in_rect(&st.toolbar_rect, x, y) {
+                    toolbar_buttons(st.toolbar_rect)
+                        .iter()
+                        .position(|(br, _)| pt_in_rect(br, x, y))
+                } else {
+                    None
+                };
+                if next_hover != st.hover_btn {
+                    st.hover_btn = next_hover;
+                    InvalidateRect(hwnd, &st.toolbar_rect, 0);
+                }
             }
             0
         }
@@ -695,11 +1249,54 @@ unsafe extern "system" fn overlay_wndproc(
                 ReleaseCapture();
                 let x1 = (lparam as i16) as i32;
                 let y1 = ((lparam >> 16) as i16) as i32;
-                let (x, y, w, h) = normalized_rect(st.start_x, st.start_y, x1, y1, st.w, st.h);
-                if w >= 4 && h >= 4 {
-                    st.result_rect = Some((x as u32, y as u32, w as u32, h as u32));
+                match st.tool {
+                    AnnotTool::Select => {
+                        let (x, y, w, h) =
+                            normalized_rect(st.start_x, st.start_y, x1, y1, st.w, st.h);
+                        if w >= 4 && h >= 4 {
+                            st.result_rect = Some((x as u32, y as u32, w as u32, h as u32));
+                        }
+                        DestroyWindow(hwnd);
+                    }
+                    AnnotTool::Arrow => {
+                        if (x1 - st.start_x).abs() >= 3 || (y1 - st.start_y).abs() >= 3 {
+                            st.annotations.push(Annotation::Arrow {
+                                x0: st.start_x as f32,
+                                y0: st.start_y as f32,
+                                x1: x1 as f32,
+                                y1: y1 as f32,
+                                color: st.color,
+                                width: st.stroke_width,
+                            });
+                        }
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    AnnotTool::Ellipse => {
+                        let (ex1, ey1) = ellipse_end_with_shift(st.start_x, st.start_y, x1, y1);
+                        if (ex1 - st.start_x).abs() >= 3 && (ey1 - st.start_y).abs() >= 3 {
+                            st.annotations.push(Annotation::Ellipse {
+                                x0: st.start_x as f32,
+                                y0: st.start_y as f32,
+                                x1: ex1 as f32,
+                                y1: ey1 as f32,
+                                color: st.color,
+                                width: st.stroke_width,
+                            });
+                        }
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    AnnotTool::Freehand => {
+                        if !st.freehand_pts.is_empty() {
+                            let points = std::mem::take(&mut st.freehand_pts);
+                            st.annotations.push(Annotation::Freehand {
+                                points,
+                                color: st.color,
+                                width: st.stroke_width,
+                            });
+                        }
+                        InvalidateRect(hwnd, null(), 0);
+                    }
                 }
-                DestroyWindow(hwnd);
             }
             0
         }
@@ -711,25 +1308,86 @@ unsafe extern "system" fn overlay_wndproc(
             0
         }
         WM_KEYDOWN => {
-            if wparam as u16 == VK_ESCAPE {
+            let vk = wparam as u16;
+            let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+            if vk == VK_ESCAPE {
                 st.dragging = false;
                 ReleaseCapture();
                 st.result_rect = None;
                 DestroyWindow(hwnd);
+            } else if !st.dragging {
+                match vk {
+                    0x31 => {
+                        st.tool = AnnotTool::Select;
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    0x32 => {
+                        st.tool = AnnotTool::Arrow;
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    0x33 => {
+                        st.tool = AnnotTool::Ellipse;
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    0x34 => {
+                        st.tool = AnnotTool::Freehand;
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    0x5A if ctrl => {
+                        st.annotations.pop();
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    _ => {}
+                }
             }
             0
         }
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
-            BitBlt(st.back_dc, 0, 0, st.w, st.h, st.dim_dc, 0, 0, SRCCOPY);
 
-            if st.dragging {
+            if st.tool == AnnotTool::Select {
+                BitBlt(st.back_dc, 0, 0, st.w, st.h, st.dim_dc, 0, 0, SRCCOPY);
+                if st.dragging {
+                    let (x, y, w, h) =
+                        normalized_rect(st.start_x, st.start_y, st.cur_x, st.cur_y, st.w, st.h);
+                    if w > 0 && h > 0 {
+                        BitBlt(st.back_dc, x, y, w, h, st.bright_dc, x, y, SRCCOPY);
+                    }
+                }
+            } else {
+                BitBlt(st.back_dc, 0, 0, st.w, st.h, st.bright_dc, 0, 0, SRCCOPY);
+            }
+
+            // Flush batched GDI BitBlts before CPU rasterization into back_bits.
+            GdiFlush();
+            let back_slice =
+                std::slice::from_raw_parts_mut(st.back_bits, (st.w as usize) * (st.h as usize) * 4);
+            if !st.annotations.is_empty() {
+                rasterize_annotations_into_bgra(
+                    back_slice,
+                    st.w as u32,
+                    st.h as u32,
+                    0,
+                    0,
+                    &st.annotations,
+                );
+            }
+            if let Some(preview) = build_preview_annotation(st) {
+                rasterize_annotations_into_bgra(
+                    back_slice,
+                    st.w as u32,
+                    st.h as u32,
+                    0,
+                    0,
+                    &[preview],
+                );
+            }
+
+            if st.tool == AnnotTool::Select && st.dragging {
                 let (x, y, w, h) =
                     normalized_rect(st.start_x, st.start_y, st.cur_x, st.cur_y, st.w, st.h);
                 if w > 0 && h > 0 {
-                    BitBlt(st.back_dc, x, y, w, h, st.bright_dc, x, y, SRCCOPY);
-
                     let old_pen = SelectObject(st.back_dc, st.border_pen);
                     let old_brush = SelectObject(st.back_dc, GetStockObject(HOLLOW_BRUSH));
                     windows_sys::Win32::Graphics::Gdi::Rectangle(
@@ -762,6 +1420,10 @@ unsafe extern "system" fn overlay_wndproc(
                     SelectObject(st.back_dc, old_font);
                 }
             }
+
+            draw_toolbar_bg(st.back_dc, st);
+            GdiFlush();
+            draw_toolbar_icons(back_slice, st.w as u32, st.h as u32, st);
 
             BitBlt(hdc, 0, 0, st.w, st.h, st.back_dc, 0, 0, SRCCOPY);
             EndPaint(hwnd, &ps);

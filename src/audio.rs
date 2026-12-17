@@ -126,6 +126,7 @@ fn run_pipe_loop(pipe: HANDLE, kind: CaptureKind, stop: Arc<AtomicBool>) {
 
     // Hardware-clock driven: stream real WASAPI packets directly (zero quartz drift over long sessions),
     // synthesizing 10ms silence ticks only when WASAPI delivers nothing for >= 20ms (true silence).
+    // Anchor strictly after ConnectNamedPipe so each pipe measures silence from client connect.
     let mut last_real_audio = Instant::now();
     let mut silence_emitted_frames: u64 = 0;
 

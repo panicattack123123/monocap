@@ -2,6 +2,7 @@
 
 //! monocap — minimalist Windows utility unifying NVENC instant replay and ShareX-style screenshots.
 
+mod annotate;
 mod audio;
 mod config;
 mod display;

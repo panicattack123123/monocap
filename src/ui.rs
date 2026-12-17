@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Color32, FontFamily, FontId, Frame, Key, Layout, Margin, RichText, Rounding, Sense,
+    self, Align, Color32, FontFamily, FontId, Frame, Layout, Margin, RichText, Rounding, Sense,
     Stroke, Vec2, ViewportCommand,
 };
 use mono_core::theme::{
@@ -21,10 +21,11 @@ use mono_core::win::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
+    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 
-use crate::config::{egui_key_to_vk, AppConfig, HotkeySpec};
+use crate::config::{AppConfig, HotkeySpec};
 use crate::display::{pick_folder_dialog, probe_hardware, DisplayTarget};
 use crate::screenshot::copy_png_file_to_clipboard;
 use crate::tray::{open_path, spawn_tray_and_hotkeys, AppCore, ShotMode, UiEvent};
@@ -54,6 +55,7 @@ pub struct MonocapApp {
     displays: Vec<DisplayTarget>,
     autostart: bool,
     rebinding: Option<RebindTarget>,
+    rebind_prev_down: [bool; 256],
     toast: Option<(String, Instant)>,
 
     startup_stage: u8,
@@ -135,6 +137,7 @@ impl MonocapApp {
             displays,
             autostart,
             rebinding: None,
+            rebind_prev_down: [false; 256],
             toast: None,
             startup_stage: 0,
             hide_after_first_frame: start_minimized,
@@ -218,43 +221,44 @@ impl MonocapApp {
         };
         ctx.request_repaint_after(Duration::from_millis(50));
 
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        ctx.request_repaint_after(Duration::from_millis(16));
+
+        let mut newly_pressed: Option<u32> = None;
+        let mut esc_pressed = false;
+        unsafe {
+            for vk in 0x20usize..=0xDFusize {
+                let down = (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0;
+                let prev = self.rebind_prev_down[vk];
+                self.rebind_prev_down[vk] = down;
+                if down && !prev && is_bindable_vk(vk as u32) && newly_pressed.is_none() {
+                    newly_pressed = Some(vk as u32);
+                }
+            }
+            let esc_down = (GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000) != 0;
+            let esc_prev = self.rebind_prev_down[VK_ESCAPE as usize];
+            self.rebind_prev_down[VK_ESCAPE as usize] = esc_down;
+            if esc_down && !esc_prev {
+                esc_pressed = true;
+            }
+        }
+
+        if esc_pressed {
             self.rebinding = None;
+            self.core.hotkeys_paused.store(false, Ordering::Relaxed);
             return;
         }
 
-        let pressed_vk = unsafe {
-            if (GetAsyncKeyState(VK_SNAPSHOT as i32) as u16 & 0x8000) != 0 {
-                Some(VK_SNAPSHOT as u32)
-            } else {
-                None
-            }
-        }
-        .or_else(|| {
-            ctx.input(|i| {
-                i.events.iter().find_map(|ev| match ev {
-                    egui::Event::Key {
-                        key,
-                        pressed: true,
-                        repeat: false,
-                        ..
-                    } => egui_key_to_vk(*key),
-                    _ => None,
-                })
-            })
-        });
-
-        let Some(vk) = pressed_vk else {
+        let Some(vk) = newly_pressed else {
             return;
         };
 
         let (ctrl, alt, shift, win) = unsafe {
-            let down = |k: i32| (GetAsyncKeyState(k) as u16 & 0x8000) != 0;
+            let down = |k: u16| (GetAsyncKeyState(k as i32) as u16 & 0x8000) != 0;
             (
-                down(VK_CONTROL as i32),
-                down(VK_MENU as i32),
-                down(VK_SHIFT as i32),
-                down(VK_LWIN as i32) || down(VK_RWIN as i32),
+                down(VK_CONTROL) || down(VK_LCONTROL) || down(VK_RCONTROL),
+                down(VK_MENU) || down(VK_LMENU) || down(VK_RMENU),
+                down(VK_SHIFT) || down(VK_LSHIFT) || down(VK_RSHIFT),
+                down(VK_LWIN) || down(VK_RWIN),
             )
         };
 
@@ -272,6 +276,7 @@ impl MonocapApp {
             RebindTarget::Window => self.draft.hk_window = spec,
         }
         self.rebinding = None;
+        self.core.hotkeys_paused.store(false, Ordering::Relaxed);
         self.commit_draft();
         self.show_toast(format!("Назначено: {}", spec.label()));
     }
@@ -753,6 +758,37 @@ impl MonocapApp {
                 changed = true;
             }
 
+            ui.add_space(4.0);
+            if ui
+                .checkbox(
+                    &mut self.draft.stretch_16_9,
+                    RichText::new("Растянуть 4:3 до 16:9 (Discord/Telegram; откл. 0-copy)")
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .color(TEXT_PRIMARY),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Пауза вне игры (.exe):")
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .color(TEXT_SECONDARY),
+                );
+                let te = ui.add(
+                    egui::TextEdit::singleline(&mut self.draft.privacy_target_exe)
+                        .hint_text("напр. r5apex.exe")
+                        .font(FontId::new(11.5, FontFamily::Monospace))
+                        .desired_width((ui.available_width() - 160.0).max(110.0)),
+                );
+                if te.lost_focus() {
+                    changed = true;
+                }
+            });
+
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
@@ -851,6 +887,7 @@ impl MonocapApp {
                     if ui.add(secondary_btn("Сбросить", 20.0)).clicked() {
                         self.draft.reset_hotkeys();
                         self.rebinding = None;
+                        self.core.hotkeys_paused.store(false, Ordering::Relaxed);
                         changed = true;
                     }
                 });
@@ -868,7 +905,19 @@ impl MonocapApp {
                 setting_row(ui, name, |ui| {
                     let text = if waiting { "Нажми клавишу… (Esc)" } else { &label };
                     if choice_pill(ui, text, waiting) {
-                        self.rebinding = if waiting { None } else { Some(target) };
+                        if waiting {
+                            self.rebinding = None;
+                            self.core.hotkeys_paused.store(false, Ordering::Relaxed);
+                        } else {
+                            unsafe {
+                                for vk in 0..256usize {
+                                    self.rebind_prev_down[vk] =
+                                        (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0;
+                                }
+                            }
+                            self.rebinding = Some(target);
+                            self.core.hotkeys_paused.store(true, Ordering::Relaxed);
+                        }
                     }
                 });
             }
@@ -1079,4 +1128,17 @@ fn secondary_btn(text: &str, h: f32) -> egui::Button<'_> {
     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
     .rounding(Rounding::same(6.0))
     .min_size(Vec2::new(0.0, h))
+}
+
+fn is_bindable_vk(vk: u32) -> bool {
+    matches!(
+        vk,
+        0x20..=0x24
+            | 0x2C..=0x2E
+            | 0x30..=0x39
+            | 0x41..=0x5A
+            | 0x70..=0x7B
+            | 0xBA..=0xC0
+            | 0xDB..=0xDF
+    )
 }

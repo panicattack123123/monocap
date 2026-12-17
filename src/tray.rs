@@ -92,6 +92,7 @@ pub struct AppCore {
     egui_ctx: Mutex<Option<egui::Context>>,
     pub visible: AtomicBool,
     pub stop: AtomicBool,
+    pub hotkeys_paused: AtomicBool,
     pub main_hwnd: AtomicIsize,
     tray_hwnd: AtomicIsize,
 }
@@ -114,6 +115,7 @@ impl AppCore {
             egui_ctx: Mutex::new(None),
             visible: AtomicBool::new(initial_visible),
             stop: AtomicBool::new(false),
+            hotkeys_paused: AtomicBool::new(false),
             main_hwnd: AtomicIsize::new(0),
             tray_hwnd: AtomicIsize::new(0),
         });
@@ -631,6 +633,9 @@ unsafe extern "system" fn tray_wndproc(
 
     match msg {
         WM_HOTKEY => {
+            if st.core.hotkeys_paused.load(Ordering::Relaxed) {
+                return 0;
+            }
             match wparam as i32 {
                 HK_REPLAY => st.core.trigger_save_replay(),
                 HK_REGION => st.core.trigger_shot(ShotMode::Region, false),

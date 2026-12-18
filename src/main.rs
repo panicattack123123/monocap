@@ -12,6 +12,7 @@ mod screenshot;
 mod toast;
 mod tray;
 mod ui;
+mod updater;
 
 use std::sync::Arc;
 

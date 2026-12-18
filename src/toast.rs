@@ -19,10 +19,10 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
     GetWindowLongPtrW, KillTimer, PostMessageW, RegisterClassW, SetTimer, SetWindowLongPtrW,
-    ShowWindow, TranslateMessage, UpdateLayeredWindow, CREATESTRUCTW, GWLP_USERDATA, MSG,
-    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_CREATE, WM_DESTROY, WM_ERASEBKGND,
-    WM_NCCREATE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CREATESTRUCTW,
+    GWLP_USERDATA, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    ULW_ALPHA, WM_APP, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_NCCREATE, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::annotate::{draw_ellipse_aa, draw_filled_circle_aa};
@@ -385,12 +385,23 @@ unsafe extern "system" fn osd_wndproc(
                 .unwrap_or_default();
 
             render_osd_frame(st, &label);
-            if was_visible {
+            let show_y = if was_visible {
                 apply_layered(hwnd, st, st.target_y, 255);
+                st.target_y
             } else {
                 apply_layered(hwnd, st, st.target_y - 14, 0);
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
+                st.target_y - 14
+            };
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                st.target_x,
+                show_y,
+                TOAST_W,
+                TOAST_H,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
             st.visible = true;
             SetTimer(hwnd, TIMER_ID, TIMER_INTERVAL_MS, None);
             0

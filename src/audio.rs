@@ -6,7 +6,7 @@ use std::f32::consts::TAU;
 use std::fs::OpenOptions;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -212,53 +212,141 @@ fn build_chime_wav() -> Vec<u8> {
     wav
 }
 
-pub struct AudioPipe {
-    pub pipe_path: String,
+struct AudioChunk {
+    start_at: Instant,
+    samples: Vec<f32>,
+}
+
+/// Rolling in-memory 48kHz stereo `f32` audio ring buffer decoupled from video capture.
+pub struct AudioRingBuffer {
+    chunks: VecDeque<AudioChunk>,
+    max_duration: Duration,
+}
+
+impl AudioRingBuffer {
+    pub fn new(max_secs: u64) -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            max_duration: Duration::from_secs(max_secs.max(10)),
+        }
+    }
+
+    pub fn set_max_secs(&mut self, max_secs: u64) {
+        self.max_duration = Duration::from_secs(max_secs.max(10));
+        self.evict(Instant::now());
+    }
+
+    pub fn push_chunk(&mut self, start_at: Instant, samples: Vec<f32>, now: Instant) {
+        if samples.is_empty() {
+            return;
+        }
+        self.chunks.push_back(AudioChunk { start_at, samples });
+        self.evict(now);
+    }
+
+    fn evict(&mut self, now: Instant) {
+        let cutoff = now.checked_sub(self.max_duration);
+        let Some(cutoff) = cutoff else {
+            return;
+        };
+        while let Some(front) = self.chunks.front() {
+            let frames = front.samples.len() / CHANNELS;
+            let end_at =
+                front.start_at + Duration::from_secs_f64(frames as f64 / TARGET_RATE as f64);
+            if end_at < cutoff {
+                self.chunks.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Slices `[win_start..win_end]` into a contiguous 48kHz stereo `f32` buffer,
+    /// zero-filling any silent gaps so total sample count strictly matches window duration.
+    pub fn slice_window(&self, win_start: Instant, win_end: Instant) -> Vec<f32> {
+        if win_end <= win_start {
+            return Vec::new();
+        }
+        let dur_secs = win_end.duration_since(win_start).as_secs_f64();
+        let total_frames = (dur_secs * TARGET_RATE as f64).round() as usize;
+        if total_frames == 0 {
+            return Vec::new();
+        }
+        let mut out = vec![0.0f32; total_frames * CHANNELS];
+
+        for chunk in &self.chunks {
+            let c_frames = chunk.samples.len() / CHANNELS;
+            if c_frames == 0 {
+                continue;
+            }
+            let c_end =
+                chunk.start_at + Duration::from_secs_f64(c_frames as f64 / TARGET_RATE as f64);
+            let ov_start = win_start.max(chunk.start_at);
+            let ov_end = win_end.min(c_end);
+            if ov_end <= ov_start {
+                continue;
+            }
+            let dst_frame = (ov_start.duration_since(win_start).as_secs_f64() * TARGET_RATE as f64)
+                .round() as usize;
+            let src_frame = (ov_start.duration_since(chunk.start_at).as_secs_f64()
+                * TARGET_RATE as f64)
+                .round() as usize;
+            let copy_frames = (ov_end.duration_since(ov_start).as_secs_f64() * TARGET_RATE as f64)
+                .round() as usize;
+            if dst_frame >= total_frames || src_frame >= c_frames {
+                continue;
+            }
+            let n = copy_frames
+                .min(total_frames - dst_frame)
+                .min(c_frames - src_frame);
+            if n > 0 {
+                out[dst_frame * CHANNELS..(dst_frame + n) * CHANNELS].copy_from_slice(
+                    &chunk.samples[src_frame * CHANNELS..(src_frame + n) * CHANNELS],
+                );
+            }
+        }
+        out
+    }
+}
+
+pub struct AudioRingCapture {
+    ring: Arc<Mutex<AudioRingBuffer>>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
-impl AudioPipe {
+impl AudioRingCapture {
     pub fn start(
-        pipe_name: String,
         kind: CaptureKind,
         preferred_device_id: String,
         gain: f32,
-    ) -> Result<Self, String> {
-        let pipe_path = format!(r"\\.\pipe\{pipe_name}");
-        let wide: Vec<u16> = pipe_path.encode_utf16().chain(Some(0)).collect();
-
-        // Create pipe synchronously before returning so FFmpeg can immediately connect.
-        let handle = unsafe {
-            CreateNamedPipeW(
-                wide.as_ptr(),
-                PIPE_ACCESS_OUTBOUND,
-                PIPE_TYPE_BYTE | PIPE_WAIT,
-                1,
-                131_072,
-                0,
-                0,
-                null(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            return Err(format!("CreateNamedPipeW({pipe_path}) failed: {}", unsafe {
-                GetLastError()
-            }));
-        }
-
+        max_secs: u64,
+    ) -> Self {
+        let ring = Arc::new(Mutex::new(AudioRingBuffer::new(max_secs)));
         let stop = Arc::new(AtomicBool::new(false));
+        let ring_t = ring.clone();
         let stop_t = stop.clone();
-        let raw_handle = handle as usize;
         let join = thread::spawn(move || {
-            run_pipe_loop(raw_handle as HANDLE, kind, preferred_device_id, gain, stop_t);
+            run_ring_loop(kind, preferred_device_id, gain, ring_t, stop_t);
         });
-
-        Ok(Self {
-            pipe_path,
+        Self {
+            ring,
             stop,
             join: Some(join),
-        })
+        }
+    }
+
+    pub fn set_max_secs(&self, max_secs: u64) {
+        if let Ok(mut r) = self.ring.lock() {
+            r.set_max_secs(max_secs);
+        }
+    }
+
+    pub fn snapshot_window(&self, start: Instant, end: Instant) -> Vec<f32> {
+        self.ring
+            .lock()
+            .map(|r| r.slice_window(start, end))
+            .unwrap_or_default()
     }
 
     pub fn stop(mut self) {
@@ -267,47 +355,30 @@ impl AudioPipe {
 
     fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        // Unblock ConnectNamedPipe if FFmpeg exited before opening this pipe.
-        let _ = OpenOptions::new().read(true).open(&self.pipe_path);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
     }
 }
 
-impl Drop for AudioPipe {
+impl Drop for AudioRingCapture {
     fn drop(&mut self) {
         self.shutdown();
     }
 }
 
-fn run_pipe_loop(
-    pipe: HANDLE,
+fn run_ring_loop(
     kind: CaptureKind,
     preferred_id: String,
     gain: f32,
+    ring: Arc<Mutex<AudioRingBuffer>>,
     stop: Arc<AtomicBool>,
 ) {
-    let connected = unsafe {
-        let ok = ConnectNamedPipe(pipe, null_mut());
-        ok != 0 || GetLastError() == ERROR_PIPE_CONNECTED
-    };
-    if !connected || stop.load(Ordering::Relaxed) {
-        unsafe { CloseHandle(pipe) };
-        return;
-    }
-
     let co_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
     let mut cap = WasapiStream::open(kind, &preferred_id, gain);
     let mut reopen_at = Instant::now() + Duration::from_secs(2);
     let mut queue: VecDeque<f32> = VecDeque::with_capacity(MAX_QUEUE_FRAMES * CHANNELS);
-    let mut out_f32 = Vec::with_capacity(CHUNK_FRAMES * CHANNELS * 4);
-
-    // Hardware-clock driven: stream real WASAPI packets directly (zero quartz drift over long sessions),
-    // synthesizing 10ms silence ticks only when WASAPI delivers nothing for >= 20ms (true silence).
-    // Anchor strictly after ConnectNamedPipe so each pipe measures silence from client connect.
-    let mut last_real_audio = Instant::now();
-    let mut silence_emitted_frames: u64 = 0;
+    let mut stream_cursor: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
         if let Some(stream) = cap.as_mut() {
@@ -327,37 +398,27 @@ fn run_pipe_loop(
         }
 
         if queue.len() >= CHUNK_FRAMES * CHANNELS {
-            out_f32.clear();
             let avail_frames = queue.len() / CHANNELS;
+            let mut samples = Vec::with_capacity(avail_frames * CHANNELS);
             for _ in 0..(avail_frames * CHANNELS) {
-                out_f32.push(queue.pop_front().unwrap_or(0.0));
+                samples.push(queue.pop_front().unwrap_or(0.0));
             }
-            if !write_all(pipe, &out_f32) {
-                break;
-            }
-            last_real_audio = Instant::now();
-            silence_emitted_frames = 0;
-        } else {
-            let idle = last_real_audio.elapsed();
-            if idle >= Duration::from_millis(20) {
-                let silent_secs = (idle - Duration::from_millis(20)).as_secs_f64();
-                let target_silence = (silent_secs * TARGET_RATE as f64) as u64;
-                let due = target_silence.saturating_sub(silence_emitted_frames) as usize;
-                if due >= CHUNK_FRAMES {
-                    let emit = due.min(CHUNK_FRAMES * 4);
-                    out_f32.clear();
-                    let from_q = (queue.len() / CHANNELS).min(emit);
-                    for _ in 0..(from_q * CHANNELS) {
-                        out_f32.push(queue.pop_front().unwrap_or(0.0));
-                    }
-                    out_f32.resize(emit * CHANNELS, 0.0);
-                    if !write_all(pipe, &out_f32) {
-                        break;
-                    }
-                    silence_emitted_frames += emit as u64;
-                    continue;
+            let dur = Duration::from_secs_f64(avail_frames as f64 / TARGET_RATE as f64);
+            let now = Instant::now();
+            let start_at = match stream_cursor {
+                Some(cursor)
+                    if now.saturating_duration_since(cursor + dur) <= Duration::from_millis(45)
+                        && (cursor + dur).saturating_duration_since(now) <= Duration::from_millis(45) =>
+                {
+                    cursor
                 }
+                _ => now - dur,
+            };
+            stream_cursor = Some(start_at + dur);
+            if let Ok(mut r) = ring.lock() {
+                r.push_chunk(start_at, samples, now);
             }
+        } else {
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -366,7 +427,86 @@ fn run_pipe_loop(
     if co_ok {
         unsafe { CoUninitialize() };
     }
-    unsafe { CloseHandle(pipe) };
+}
+
+/// One-shot Named Pipe writer used only during clip save/mux so video capture never blocks on audio.
+pub struct OneShotPcmPipe {
+    pub pipe_path: String,
+    abort: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl OneShotPcmPipe {
+    pub fn spawn(pipe_name: String, samples: Vec<f32>) -> Result<Self, String> {
+        let pipe_path = format!(r"\\.\pipe\{pipe_name}");
+        let wide: Vec<u16> = pipe_path.encode_utf16().chain(Some(0)).collect();
+
+        let handle = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_OUTBOUND,
+                PIPE_TYPE_BYTE | PIPE_WAIT,
+                1,
+                131_072,
+                0,
+                0,
+                null(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err(format!("CreateNamedPipeW({pipe_path}) failed: {}", unsafe {
+                GetLastError()
+            }));
+        }
+
+        let abort = Arc::new(AtomicBool::new(false));
+        let abort_t = abort.clone();
+        let raw_handle = handle as usize;
+        let join = thread::spawn(move || {
+            let pipe = raw_handle as HANDLE;
+            let connected = unsafe {
+                let ok = ConnectNamedPipe(pipe, null_mut());
+                ok != 0 || GetLastError() == ERROR_PIPE_CONNECTED
+            };
+            if connected && !abort_t.load(Ordering::Relaxed) {
+                for chunk in samples.chunks(16_384) {
+                    if abort_t.load(Ordering::Relaxed) || !write_all(pipe, chunk) {
+                        break;
+                    }
+                }
+            }
+            unsafe { CloseHandle(pipe) };
+        });
+
+        Ok(Self {
+            pipe_path,
+            abort,
+            join: Some(join),
+        })
+    }
+
+    pub fn finish(mut self, abort_if_blocked: bool) {
+        if abort_if_blocked {
+            self.abort.store(true, Ordering::Relaxed);
+            // Unblock ConnectNamedPipe if FFmpeg exited before opening this pipe.
+            let _ = OpenOptions::new().read(true).open(&self.pipe_path);
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for OneShotPcmPipe {
+    fn drop(&mut self) {
+        if self.join.is_some() {
+            self.abort.store(true, Ordering::Relaxed);
+            let _ = OpenOptions::new().read(true).open(&self.pipe_path);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
 }
 
 fn write_all(pipe: HANDLE, samples: &[f32]) -> bool {
@@ -697,5 +837,24 @@ mod tests {
         assert!((4798..=4802).contains(&frames), "unexpected frame count {frames}");
         assert!((out[0] - 0.25).abs() < 1e-5);
         assert!((out[1] + 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn audio_ring_fills_silence_and_slices_exact_window() {
+        let t0 = Instant::now();
+        let mut ring = AudioRingBuffer::new(30);
+        // Push 10ms chunk at t0 + 100ms, leaving 0..100ms and 110..200ms as WASAPI silence.
+        let chunk = vec![0.5_f32; 480 * 2];
+        ring.push_chunk(t0 + Duration::from_millis(100), chunk, t0 + Duration::from_millis(110));
+
+        let sliced = ring.slice_window(t0, t0 + Duration::from_millis(200));
+        // 200ms @ 48kHz stereo = 9600 frames = 19200 f32 samples.
+        assert_eq!(sliced.len(), 9600 * 2);
+        // Leading silence at frame 0
+        assert_eq!(sliced[0], 0.0);
+        // Signal inside [100ms..110ms] at frame 4800
+        assert!((sliced[4800 * 2] - 0.5).abs() < 1e-6);
+        // Trailing silence at frame 6000
+        assert_eq!(sliced[6000 * 2], 0.0);
     }
 }

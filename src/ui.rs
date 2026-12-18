@@ -13,7 +13,7 @@ use mono_core::theme::{
     clear_color, configure_fonts_and_style, handle_frameless_resize, BAR_EMPTY, BG_CANVAS,
     BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use mono_core::updater::{open_url, UpdaterHandle};
+use mono_core::updater::open_url;
 use mono_core::widgets::{mini_tag, mono_card, toast_overlay, update_badge_button};
 use mono_core::win::{
     apply_dwm_style, get_foreground_hwnd, hide_hwnd, is_autostart_enabled, is_window_visible,
@@ -32,6 +32,7 @@ use crate::display::{pick_folder_dialog, probe_hardware, DisplayTarget};
 use crate::i18n::Lang;
 use crate::screenshot::copy_png_file_to_clipboard;
 use crate::tray::{open_path, spawn_tray_and_hotkeys, AppCore, ShotMode, UiEvent};
+use crate::updater::UpdaterHandle;
 
 const AUTOSTART_NAME: &str = "monocap";
 
@@ -160,7 +161,7 @@ impl MonocapApp {
                 },
             )
         } else {
-            UpdaterHandle::disabled("panicattack123123/monocap", DISPLAY_VERSION)
+            UpdaterHandle::disabled()
         };
 
         Self {

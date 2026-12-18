@@ -11,7 +11,7 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -24,7 +24,7 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 
-use crate::audio::{AudioPipe, CaptureKind};
+use crate::audio::{AudioRingCapture, CaptureKind, OneShotPcmPipe};
 use crate::config::AppConfig;
 use crate::display::{probe_hardware, resolve_display, DisplayTarget, VideoEncoder};
 use crate::screenshot::{exe_stem_for_hwnd, foreground_hwnd};
@@ -230,23 +230,62 @@ fn find_file_recursive(dir: &Path, target_lower: &str, max_depth: u8) -> Option<
     None
 }
 
-struct RunSegment {
-    init: Arc<Vec<u8>>,
-    frags: VecDeque<Arc<Vec<u8>>>,
+struct FragEntry {
+    data: Arc<Vec<u8>>,
+    start_at: Instant,
+    end_at: Instant,
 }
 
+struct RunSegment {
+    init: Arc<Vec<u8>>,
+    frags: VecDeque<FragEntry>,
+}
+
+#[cfg(test)]
 pub type SegmentSnapshot = Vec<(Arc<Vec<u8>>, Vec<Arc<Vec<u8>>>)>;
+
+pub struct TimedSegment {
+    pub init: Arc<Vec<u8>>,
+    pub frags: Vec<Arc<Vec<u8>>>,
+    pub start_at: Instant,
+    pub end_at: Instant,
+}
+
+fn find_child_box<'a>(mut buf: &'a [u8], target: &[u8; 4]) -> Option<&'a [u8]> {
+    while buf.len() >= 8 {
+        let size = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        if size < 8 || size > buf.len() {
+            return None;
+        }
+        if &buf[4..8] == target {
+            return Some(&buf[..size]);
+        }
+        buf = &buf[size..];
+    }
+    None
+}
+
+fn parse_moof_sample_count(moof: &[u8]) -> Option<u32> {
+    let traf = find_child_box(moof.get(8..)?, b"traf")?;
+    let trun = find_child_box(traf.get(8..)?, b"trun")?;
+    if trun.len() >= 16 {
+        Some(u32::from_be_bytes([trun[12], trun[13], trun[14], trun[15]]))
+    } else {
+        None
+    }
+}
 
 /// Rolling zero-copy in-memory fragmented MP4 ring buffer spanning compatible FFmpeg restarts
 /// (e.g. Alt+Tab / UAC / Win+L). Snapshots clone only `Arc` handles (0 extra video bytes in RAM).
 pub struct Mp4RingBuffer {
     segments: VecDeque<RunSegment>,
     building_init: Vec<u8>,
-    pending_moof: Option<Vec<u8>>,
+    pending_moof: Option<(Vec<u8>, Option<u32>)>,
     total_frags: usize,
     total_bytes: usize,
     max_fragments: usize,
     max_bytes: usize,
+    fps: u32,
 }
 
 impl Mp4RingBuffer {
@@ -259,7 +298,12 @@ impl Mp4RingBuffer {
             total_bytes: 0,
             max_fragments,
             max_bytes,
+            fps: 60,
         }
+    }
+
+    pub fn set_fps(&mut self, fps: u32) {
+        self.fps = fps.max(1);
     }
 
     pub fn set_max_fragments(&mut self, max_fragments: usize) {
@@ -326,15 +370,42 @@ impl Mp4RingBuffer {
                 });
             }
             b"moof" => {
-                self.pending_moof = Some(data);
+                let samples = parse_moof_sample_count(&data);
+                self.pending_moof = Some((data, samples));
             }
             b"mdat" => {
-                if let (Some(mut frag), Some(seg)) =
+                if let (Some((mut frag, sample_count)), Some(seg)) =
                     (self.pending_moof.take(), self.segments.back_mut())
                 {
+                    let now = Instant::now();
+                    let dur_secs = sample_count
+                        .filter(|&c| c > 0)
+                        .map(|c| c as f64 / self.fps.max(1) as f64)
+                        .unwrap_or(FRAGMENT_SECS as f64);
+                    let frag_dur = Duration::from_secs_f64(dur_secs.max(0.05));
+                    let end_at = now;
+                    let start_at = if let Some(prev) = seg.frags.back() {
+                        let expected_end = prev.end_at + frag_dur;
+                        if now.saturating_duration_since(expected_end) <= Duration::from_millis(350)
+                            && expected_end.saturating_duration_since(now)
+                                <= Duration::from_millis(350)
+                        {
+                            prev.end_at
+                        } else {
+                            now.checked_sub(frag_dur).unwrap_or(now)
+                        }
+                    } else {
+                        now.checked_sub(frag_dur).unwrap_or(now)
+                    }
+                    .min(end_at.checked_sub(Duration::from_millis(50)).unwrap_or(end_at));
+
                     frag.extend_from_slice(&data);
                     let len = frag.len();
-                    seg.frags.push_back(Arc::new(frag));
+                    seg.frags.push_back(FragEntry {
+                        data: Arc::new(frag),
+                        start_at,
+                        end_at,
+                    });
                     self.total_frags += 1;
                     self.total_bytes += len;
                     self.evict();
@@ -351,7 +422,7 @@ impl Mp4RingBuffer {
             if let Some(front) = self.segments.front_mut() {
                 if let Some(old) = front.frags.pop_front() {
                     self.total_frags = self.total_frags.saturating_sub(1);
-                    self.total_bytes = self.total_bytes.saturating_sub(old.len());
+                    self.total_bytes = self.total_bytes.saturating_sub(old.data.len());
                 }
                 if front.frags.is_empty() && self.segments.len() > 1 {
                     self.segments.pop_front();
@@ -367,13 +438,39 @@ impl Mp4RingBuffer {
     }
 
     /// Zero-copy snapshot: clones only `Arc` pointers (no video bytes copied in RAM).
+    #[cfg(test)]
     pub fn snapshot(&self) -> Option<(SegmentSnapshot, usize)> {
         let mut out = Vec::new();
         let mut count = 0usize;
         for seg in &self.segments {
             if !seg.frags.is_empty() {
                 count += seg.frags.len();
-                out.push((seg.init.clone(), seg.frags.iter().cloned().collect()));
+                out.push((
+                    seg.init.clone(),
+                    seg.frags.iter().map(|f| f.data.clone()).collect(),
+                ));
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some((out, count))
+        }
+    }
+
+    /// Zero-copy snapshot preserving each segment's wall-clock window `[start_at..end_at]`.
+    pub fn snapshot_timed(&self) -> Option<(Vec<TimedSegment>, usize)> {
+        let mut out = Vec::new();
+        let mut count = 0usize;
+        for seg in &self.segments {
+            if let (Some(first), Some(last)) = (seg.frags.front(), seg.frags.back()) {
+                count += seg.frags.len();
+                out.push(TimedSegment {
+                    init: seg.init.clone(),
+                    frags: seg.frags.iter().map(|f| f.data.clone()).collect(),
+                    start_at: first.start_at,
+                    end_at: last.end_at,
+                });
             }
         }
         if out.is_empty() {
@@ -503,7 +600,8 @@ pub struct ReplayEngine {
     active_child: Arc<Mutex<Option<Child>>>,
     job: Arc<Option<ProcessJob>>,
     supervisor: Option<JoinHandle<()>>,
-    generation: AtomicU64,
+    sys_audio: Option<AudioRingCapture>,
+    mic_audio: Option<AudioRingCapture>,
 }
 
 impl ReplayEngine {
@@ -511,10 +609,12 @@ impl ReplayEngine {
         let max_frags = params.max_fragments();
         let privacy_target = Arc::new(Mutex::new(params.privacy_target_exe.clone()));
         let hw = probe_hardware();
+        let mut ring = Mp4RingBuffer::new(max_frags, MAX_BUFFER_BYTES);
+        ring.set_fps(params.fps);
         Self {
             ffmpeg: find_ffmpeg(),
             params,
-            ring: Arc::new(Mutex::new(Mp4RingBuffer::new(max_frags, MAX_BUFFER_BYTES))),
+            ring: Arc::new(Mutex::new(ring)),
             privacy_target,
             privacy_paused: Arc::new(AtomicBool::new(false)),
             encoder_label: Arc::new(Mutex::new(hw.encoder.short_label().to_string())),
@@ -524,7 +624,8 @@ impl ReplayEngine {
             active_child: Arc::new(Mutex::new(None)),
             job: Arc::new(ProcessJob::new()),
             supervisor: None,
-            generation: AtomicU64::new(0),
+            sys_audio: None,
+            mic_audio: None,
         }
     }
 
@@ -561,17 +662,18 @@ impl ReplayEngine {
         }
     }
 
-    /// Updates pipeline params; restarts FFmpeg only if capture/encode params changed.
+    /// Updates pipeline params; restarts video FFmpeg only if video capture/encode params changed.
+    /// Audio device/gain changes hot-swap the independent WASAPI ring without disturbing video FPS.
     pub fn reconfigure(&mut self, next: ReplayParams) -> Result<(), String> {
         let was_running = self.is_running();
-        let only_duration_changed = self.params.cqp == next.cqp
-            && self.params.fps == next.fps
-            && self.params.display_name == next.display_name
-            && self.params.record_mic == next.record_mic
-            && self.params.audio_out_id == next.audio_out_id
-            && self.params.audio_mic_id == next.audio_mic_id
-            && self.params.mic_gain_pct == next.mic_gain_pct
-            && self.params.stretch_16_9 == next.stretch_16_9;
+        let video_changed = self.params.cqp != next.cqp
+            || self.params.fps != next.fps
+            || self.params.display_name != next.display_name
+            || self.params.stretch_16_9 != next.stretch_16_9;
+        let sys_changed = self.params.audio_out_id != next.audio_out_id;
+        let mic_changed = self.params.record_mic != next.record_mic
+            || self.params.audio_mic_id != next.audio_mic_id
+            || self.params.mic_gain_pct != next.mic_gain_pct;
 
         self.params = next;
         if let Ok(mut pt) = self.privacy_target.lock() {
@@ -582,8 +684,43 @@ impl ReplayEngine {
         }
         if let Ok(mut r) = self.ring.lock() {
             r.set_max_fragments(self.params.max_fragments());
+            r.set_fps(self.params.fps);
         }
-        if was_running && !only_duration_changed {
+
+        let audio_secs = (self.params.buffer_secs as u64).saturating_add(15);
+        if was_running && !video_changed {
+            if let Some(ref sa) = self.sys_audio {
+                sa.set_max_secs(audio_secs);
+            }
+            if let Some(ref ma) = self.mic_audio {
+                ma.set_max_secs(audio_secs);
+            }
+            if sys_changed {
+                if let Some(old) = self.sys_audio.take() {
+                    old.stop();
+                }
+                self.sys_audio = Some(AudioRingCapture::start(
+                    CaptureKind::Loopback,
+                    self.params.audio_out_id.clone(),
+                    1.0,
+                    audio_secs,
+                ));
+            }
+            if mic_changed {
+                if let Some(old) = self.mic_audio.take() {
+                    old.stop();
+                }
+                if self.params.record_mic {
+                    let mic_gain = (self.params.mic_gain_pct as f32 / 100.0).clamp(0.25, 3.0);
+                    self.mic_audio = Some(AudioRingCapture::start(
+                        CaptureKind::Microphone,
+                        self.params.audio_mic_id.clone(),
+                        mic_gain,
+                        audio_secs,
+                    ));
+                }
+            }
+        } else if was_running && video_changed {
             self.stop();
             self.start()?;
         }
@@ -604,7 +741,27 @@ impl ReplayEngine {
         }
         if let Ok(mut r) = self.ring.lock() {
             r.set_max_fragments(self.params.max_fragments());
+            r.set_fps(self.params.fps);
         }
+
+        let audio_secs = (self.params.buffer_secs as u64).saturating_add(15);
+        self.sys_audio = Some(AudioRingCapture::start(
+            CaptureKind::Loopback,
+            self.params.audio_out_id.clone(),
+            1.0,
+            audio_secs,
+        ));
+        self.mic_audio = if self.params.record_mic {
+            let mic_gain = (self.params.mic_gain_pct as f32 / 100.0).clamp(0.25, 3.0);
+            Some(AudioRingCapture::start(
+                CaptureKind::Microphone,
+                self.params.audio_mic_id.clone(),
+                mic_gain,
+                audio_secs,
+            ))
+        } else {
+            None
+        };
 
         let ring = self.ring.clone();
         let privacy_target = self.privacy_target.clone();
@@ -615,7 +772,6 @@ impl ReplayEngine {
         let active_child = self.active_child.clone();
         let job = self.job.clone();
         let params = self.params.clone();
-        let gen_base = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
 
         self.supervisor = Some(thread::spawn(move || {
             supervisor_loop(
@@ -629,7 +785,6 @@ impl ReplayEngine {
                 stop,
                 active_child,
                 job,
-                gen_base,
             );
         }));
         Ok(())
@@ -646,12 +801,18 @@ impl ReplayEngine {
         if let Some(j) = self.supervisor.take() {
             let _ = j.join();
         }
+        if let Some(a) = self.sys_audio.take() {
+            a.stop();
+        }
+        if let Some(m) = self.mic_audio.take() {
+            m.stop();
+        }
         if let Ok(mut r) = self.ring.lock() {
             r.clear();
         }
     }
 
-    /// Zero-copy snapshot of the RAM ring buffer + asynchronous remux to faststart MP4.
+    /// Zero-copy snapshot of video segments + aligned WASAPI audio slice, muxed asynchronously.
     pub fn save_async<F>(&self, clips_dir: PathBuf, on_done: F) -> Result<(), String>
     where
         F: FnOnce(Result<(PathBuf, usize, u64), String>) + Send + 'static,
@@ -671,15 +832,32 @@ impl ReplayEngine {
                 return Err("ffmpeg.exe не найден".to_string());
             }
         };
-        let Some((segments, frag_count)) = self.ring.lock().ok().and_then(|r| r.snapshot()) else {
+        let Some((segments, frag_count)) = self.ring.lock().ok().and_then(|r| r.snapshot_timed())
+        else {
             self.saving.store(false, Ordering::SeqCst);
             return Err("Буфер пуст (подожди ~2 сек)".to_string());
         };
 
+        let mux_items: Vec<(TimedSegment, Vec<f32>, Option<Vec<f32>>)> = segments
+            .into_iter()
+            .map(|seg| {
+                let sys_pcm = self
+                    .sys_audio
+                    .as_ref()
+                    .map(|a| a.snapshot_window(seg.start_at, seg.end_at))
+                    .unwrap_or_default();
+                let mic_pcm = self
+                    .mic_audio
+                    .as_ref()
+                    .map(|m| m.snapshot_window(seg.start_at, seg.end_at));
+                (seg, sys_pcm, mic_pcm)
+            })
+            .collect();
+
         let duration_secs = (frag_count * FRAGMENT_SECS).min(self.params.buffer_secs as usize);
         let saving_flag = self.saving.clone();
         thread::spawn(move || {
-            let res = write_replay_mp4(&ffmpeg, &clips_dir, &segments)
+            let res = write_replay_mp4_with_audio(&ffmpeg, &clips_dir, &mux_items)
                 .map(|(p, sz)| (p, duration_secs, sz));
             saving_flag.store(false, Ordering::SeqCst);
             on_done(res);
@@ -759,17 +937,13 @@ fn supervisor_loop(
     stop: Arc<AtomicBool>,
     active_child: Arc<Mutex<Option<Child>>>,
     job: Arc<Option<ProcessJob>>,
-    gen_base: u64,
 ) {
-    let pid = std::process::id();
-    let mut attempt: u64 = 0;
     let mut force_hwdownload = false;
     let mut force_x264 = false;
     let mut quick_failures: u32 = 0;
     let mut transient_streak: u32 = 0;
 
     while !stop.load(Ordering::Relaxed) {
-        attempt += 1;
         if let Ok(mut r) = ring.lock() {
             r.reset_stream_state();
         }
@@ -797,40 +971,6 @@ fn supervisor_loop(
             };
         }
 
-        let sys_pipe = match AudioPipe::start(
-            format!("monocap_sys_{pid}_{gen_base}_{attempt}"),
-            CaptureKind::Loopback,
-            params.audio_out_id.clone(),
-            1.0,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                set_err(&last_error, e);
-                sleep_interruptible(&stop, Duration::from_secs(2));
-                continue;
-            }
-        };
-
-        let mic_pipe = if params.record_mic {
-            let mic_gain = (params.mic_gain_pct as f32 / 100.0).clamp(0.25, 3.0);
-            match AudioPipe::start(
-                format!("monocap_mic_{pid}_{gen_base}_{attempt}"),
-                CaptureKind::Microphone,
-                params.audio_mic_id.clone(),
-                mic_gain,
-            ) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    sys_pipe.stop();
-                    set_err(&last_error, e);
-                    sleep_interruptible(&stop, Duration::from_secs(2));
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-
         let started_at = Instant::now();
         let mut cmd = build_capture_command(
             &ffmpeg,
@@ -838,16 +978,10 @@ fn supervisor_loop(
             display.as_ref(),
             encoder,
             zero_copy,
-            &sys_pipe.pipe_path,
-            mic_pipe.as_ref().map(|p| p.pipe_path.as_str()),
         );
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                sys_pipe.stop();
-                if let Some(m) = mic_pipe {
-                    m.stop();
-                }
                 set_err(&last_error, format!("Не удалось запустить ffmpeg: {e}"));
                 sleep_interruptible(&stop, Duration::from_secs(3));
                 continue;
@@ -922,10 +1056,6 @@ fn supervisor_loop(
                 let _ = c.wait();
             }
         }
-        sys_pipe.stop();
-        if let Some(m) = mic_pipe {
-            m.stop();
-        }
 
         let stderr_text = err_handle.join().unwrap_or_default();
         if stop.load(Ordering::Relaxed) {
@@ -950,10 +1080,11 @@ fn supervisor_loop(
         if lower.contains("access denied") || lower.contains("80070005") {
             // Lock screen (Win+L) or UAC prompt: keep existing RAM segments intact and retry quietly.
             sleep_interruptible(&stop, Duration::from_millis(1500));
-        } else if is_dxgi_transient && transient_streak < 10 {
-            // Alt+Tab / fullscreen mode switch before first fragment: retry quickly without degrading encoder.
-            transient_streak += 1;
-            sleep_interruptible(&stop, Duration::from_millis(200));
+        } else if is_dxgi_transient {
+            // F11 / Alt+Tab / OpenGL fullscreen mode switch: never degrade GPU zero-copy to CPU hwdownload.
+            transient_streak = transient_streak.saturating_add(1);
+            let wait_ms = if transient_streak <= 10 { 200 } else { 600 };
+            sleep_interruptible(&stop, Duration::from_millis(wait_ms));
         } else if !got_fragment && started_at.elapsed() < Duration::from_secs(5) {
             transient_streak = 0;
             quick_failures += 1;
@@ -987,8 +1118,6 @@ fn build_capture_command(
     display: Option<&DisplayTarget>,
     encoder: VideoEncoder,
     zero_copy: bool,
-    sys_pipe: &str,
-    mic_pipe: Option<&str>,
 ) -> Command {
     let mut cmd = Command::new(ffmpeg);
     cmd.creation_flags(CREATE_NO_WINDOW)
@@ -1007,17 +1136,6 @@ fn build_capture_command(
         "-filter_hw_device",
         "gpu",
     ]);
-
-    cmd.args([
-        "-thread_queue_size", "1024",
-        "-f", "f32le", "-ar", "48000", "-ac", "2", "-ch_layout", "stereo", "-i", sys_pipe,
-    ]);
-    if let Some(mic) = mic_pipe {
-        cmd.args([
-            "-thread_queue_size", "1024",
-            "-f", "f32le", "-ar", "48000", "-ac", "2", "-ch_layout", "stereo", "-i", mic,
-        ]);
-    }
 
     let gop = (params.fps * FRAGMENT_SECS as u32).to_string();
     let qp = params.cqp.to_string();
@@ -1042,21 +1160,7 @@ fn build_capture_command(
         format!("{dda},hwdownload,format=bgra[v]")
     };
 
-    if mic_pipe.is_some() {
-        let fc = format!(
-            "{v_filter};[0:a]aresample=async=1:first_pts=0,asplit=2[a0_mix][a0_out];[1:a]aresample=async=1:first_pts=0,asplit=2[a1_mix][a1_out];[a0_mix][a1_mix]amix=inputs=2:duration=longest:normalize=0[amix]"
-        );
-        cmd.args([
-            "-filter_complex", &fc,
-            "-map", "[v]",
-            "-map", "[amix]",
-            "-map", "[a0_out]",
-            "-map", "[a1_out]",
-        ]);
-    } else {
-        let fc = format!("{v_filter};[0:a]aresample=async=1:first_pts=0[a0_out]");
-        cmd.args(["-filter_complex", &fc, "-map", "[v]", "-map", "[a0_out]"]);
-    }
+    cmd.args(["-filter_complex", &v_filter, "-map", "[v]"]);
 
     match encoder {
         VideoEncoder::NvencHevc => {
@@ -1101,13 +1205,108 @@ fn build_capture_command(
     }
 
     cmd.args([
-        "-fps_mode", "cfr",
+        "-fps_mode", "vfr",
         "-color_range", "tv",
         "-colorspace", "bt709",
         "-color_primaries", "bt709",
         "-color_trc", "bt709",
         "-aspect", "16:9",
-        "-c:a", "aac",
+        "-f", "mp4",
+        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+        "pipe:1",
+    ]);
+    cmd
+}
+
+fn mux_segment_with_audio(
+    ffmpeg: &Path,
+    seg: &TimedSegment,
+    sys_pcm: &[f32],
+    mic_pcm: Option<&[f32]>,
+    out_path: &Path,
+    faststart: bool,
+) -> Result<(), String> {
+    if sys_pcm.is_empty() && mic_pcm.is_none() {
+        return remux_single_segment(ffmpeg, &seg.init, &seg.frags, out_path, faststart);
+    }
+
+    let pid = std::process::id();
+    let nonce = Local::now().timestamp_nanos_opt().unwrap_or(0);
+    let sys_pipe = OneShotPcmPipe::spawn(
+        format!("monocap_save_sys_{pid}_{nonce}"),
+        sys_pcm.to_vec(),
+    )?;
+    let mic_pipe = match mic_pcm {
+        Some(samples) => Some(OneShotPcmPipe::spawn(
+            format!("monocap_save_mic_{pid}_{nonce}"),
+            samples.to_vec(),
+        )?),
+        None => None,
+    };
+
+    let mut cmd = Command::new(ffmpeg);
+    cmd.creation_flags(CREATE_NO_WINDOW).args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-fflags",
+        "+genpts",
+        "-f",
+        "mp4",
+        "-i",
+        "pipe:0",
+        "-thread_queue_size",
+        "1024",
+        "-f",
+        "f32le",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-ch_layout",
+        "stereo",
+        "-i",
+        &sys_pipe.pipe_path,
+    ]);
+
+    if let Some(ref mp) = mic_pipe {
+        cmd.args([
+            "-thread_queue_size",
+            "1024",
+            "-f",
+            "f32le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-ch_layout",
+            "stereo",
+            "-i",
+            &mp.pipe_path,
+            "-filter_complex",
+            "[1:a]asplit=2[a1_mix][a1_out];[2:a]asplit=2[a2_mix][a2_out];[a1_mix][a2_mix]amix=inputs=2:duration=longest:normalize=0[amix]",
+            "-map",
+            "0:v:0",
+            "-map",
+            "[amix]",
+            "-map",
+            "[a1_out]",
+            "-map",
+            "[a2_out]",
+        ]);
+    } else {
+        cmd.args(["-map", "0:v:0", "-map", "1:a:0"]);
+    }
+
+    cmd.args([
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-avoid_negative_ts",
+        "make_zero",
+        "-shortest",
     ]);
 
     if mic_pipe.is_some() {
@@ -1123,12 +1322,62 @@ fn build_capture_command(
         cmd.args(["-b:a:0", "320k", "-metadata:s:a:0", "title=Games"]);
     }
 
-    cmd.args([
-        "-f", "mp4",
-        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-        "pipe:1",
-    ]);
-    cmd
+    if faststart {
+        cmd.args(["-movflags", "+faststart"]);
+    }
+
+    let mut child = match cmd
+        .arg(out_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            sys_pipe.finish(true);
+            if let Some(m) = mic_pipe {
+                m.finish(true);
+            }
+            return Err(format!("Spawn ffmpeg mux failed: {e}"));
+        }
+    };
+
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let err_thread = thread::spawn(move || {
+        let mut s = String::new();
+        let mut r = stderr;
+        let _ = r.read_to_string(&mut s);
+        s
+    });
+
+    let init = seg.init.clone();
+    let frags = seg.frags.clone();
+    let video_thread = thread::spawn(move || -> std::io::Result<()> {
+        stdin.write_all(&init)?;
+        for frag in &frags {
+            stdin.write_all(frag)?;
+        }
+        stdin.flush()?;
+        drop(stdin);
+        Ok(())
+    });
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Wait ffmpeg mux failed: {e}"))?;
+    let write_res = video_thread.join().unwrap_or(Ok(()));
+    let err_msg = err_thread.join().unwrap_or_default();
+    sys_pipe.finish(true);
+    if let Some(m) = mic_pipe {
+        m.finish(true);
+    }
+
+    if write_res.is_err() || !status.success() {
+        return Err(format!("Mux failed ({}): {}", status, err_msg.trim()));
+    }
+    Ok(())
 }
 
 fn remux_single_segment(
@@ -1144,6 +1393,8 @@ fn remux_single_segment(
         "-loglevel",
         "error",
         "-y",
+        "-fflags",
+        "+genpts",
         "-i",
         "pipe:0",
         "-map",
@@ -1193,6 +1444,7 @@ fn remux_single_segment(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn remux_segments_to_file(
     ffmpeg: &Path,
     segments: &SegmentSnapshot,
@@ -1213,8 +1465,6 @@ pub fn remux_segments_to_file(
             return Err(e);
         }
     } else {
-        // Multi-segment recovery (e.g. survived Alt+Tab / UAC): normalize each segment's timestamps
-        // then stream-copy concat into a single faststart MP4.
         let nonce = Local::now().timestamp_nanos_opt().unwrap_or(0);
         let temp_dir = env::temp_dir();
         let mut seg_files = Vec::with_capacity(segments.len());
@@ -1233,32 +1483,7 @@ pub fn remux_segments_to_file(
                 seg_files.push(seg_path);
             }
             fs::write(&list_path, list_body).map_err(|e| format!("Write concat list: {e}"))?;
-
-            let out = Command::new(ffmpeg)
-                .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-y",
-                    "-f",
-                    "concat",
-                    "-safe",
-                    "0",
-                    "-i",
-                ])
-                .arg(&list_path)
-                .args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
-                .arg(&tmp_out)
-                .output()
-                .map_err(|e| format!("Spawn concat failed: {e}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "Concat failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
-            }
-            Ok(())
+            concat_segment_files(ffmpeg, &list_path, &tmp_out)
         })();
 
         let _ = fs::remove_file(&list_path);
@@ -1278,10 +1503,110 @@ pub fn remux_segments_to_file(
     Ok(fs::metadata(out_path).map(|m| m.len()).unwrap_or(0))
 }
 
-fn write_replay_mp4(
+fn concat_segment_files(ffmpeg: &Path, list_path: &Path, tmp_out: &Path) -> Result<(), String> {
+    let out = Command::new(ffmpeg)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+        ])
+        .arg(list_path)
+        .args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
+        .arg(tmp_out)
+        .output()
+        .map_err(|e| format!("Spawn concat failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Concat failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+pub fn mux_timed_segments_to_file(
+    ffmpeg: &Path,
+    items: &[(TimedSegment, Vec<f32>, Option<Vec<f32>>)],
+    out_path: &Path,
+) -> Result<u64, String> {
+    if items.is_empty() {
+        return Err("Empty replay snapshot".to_string());
+    }
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Create clips dir failed: {e}"))?;
+    }
+    let tmp_out = out_path.with_extension("tmp.mp4");
+
+    if items.len() == 1 {
+        let (seg, sys_pcm, mic_pcm) = &items[0];
+        if let Err(e) = mux_segment_with_audio(
+            ffmpeg,
+            seg,
+            sys_pcm,
+            mic_pcm.as_deref(),
+            &tmp_out,
+            true,
+        ) {
+            let _ = fs::remove_file(&tmp_out);
+            return Err(e);
+        }
+    } else {
+        let nonce = Local::now().timestamp_nanos_opt().unwrap_or(0);
+        let temp_dir = env::temp_dir();
+        let mut seg_files = Vec::with_capacity(items.len());
+        let list_path = temp_dir.join(format!("monocap_concat_{nonce}.txt"));
+
+        let res = (|| -> Result<(), String> {
+            let mut list_body = String::new();
+            for (i, (seg, sys_pcm, mic_pcm)) in items.iter().enumerate() {
+                let seg_path = temp_dir.join(format!("monocap_seg_{nonce}_{i}.mp4"));
+                mux_segment_with_audio(
+                    ffmpeg,
+                    seg,
+                    sys_pcm,
+                    mic_pcm.as_deref(),
+                    &seg_path,
+                    false,
+                )?;
+                let escaped = seg_path
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .replace('\'', "'\\''");
+                list_body.push_str(&format!("file '{escaped}'\n"));
+                seg_files.push(seg_path);
+            }
+            fs::write(&list_path, list_body).map_err(|e| format!("Write concat list: {e}"))?;
+            concat_segment_files(ffmpeg, &list_path, &tmp_out)
+        })();
+
+        let _ = fs::remove_file(&list_path);
+        for f in seg_files {
+            let _ = fs::remove_file(f);
+        }
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp_out);
+            return Err(e);
+        }
+    }
+
+    fs::rename(&tmp_out, out_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_out);
+        format!("Rename clip failed: {e}")
+    })?;
+    Ok(fs::metadata(out_path).map(|m| m.len()).unwrap_or(0))
+}
+
+fn write_replay_mp4_with_audio(
     ffmpeg: &Path,
     dir: &Path,
-    segments: &SegmentSnapshot,
+    items: &[(TimedSegment, Vec<f32>, Option<Vec<f32>>)],
 ) -> Result<(PathBuf, u64), String> {
     let stamp = Local::now().format("%Y-%m-%d %H-%M-%S");
     let mut path = dir.join(format!("Replay {stamp}.mp4"));
@@ -1289,7 +1614,7 @@ fn write_replay_mp4(
         let ms = Local::now().timestamp_subsec_millis();
         path = dir.join(format!("Replay {stamp}-{ms:03}.mp4"));
     }
-    let size = remux_segments_to_file(ffmpeg, segments, &path)?;
+    let size = mux_timed_segments_to_file(ffmpeg, items, &path)?;
     Ok((path, size))
 }
 
@@ -1407,6 +1732,65 @@ mod tests {
         assert!(size > 2048);
         let bytes = fs::read(&out_file).unwrap();
         assert_eq!(&bytes[4..8], b"ftyp");
+        let _ = fs::remove_file(&out_file);
+    }
+
+    #[test]
+    fn ffmpeg_decoupled_video_plus_audio_mux_end_to_end() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return;
+        };
+        let mut ring = Mp4RingBuffer::new(4, 64 * 1024 * 1024);
+        ring.set_fps(60);
+
+        let mut child = Command::new(&ffmpeg)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=60:duration=2",
+                "-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "constqp", "-qp", "24", "-g", "120", "-bf", "0", "-tag:v", "hvc1",
+                "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                "pipe:1",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn video-only test");
+        let mut splitter = BoxSplitter::new();
+        let mut out = child.stdout.take().unwrap();
+        let mut buf = [0u8; 16384];
+        loop {
+            let n = out.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            splitter.feed(&buf[..n], |k, d| ring.push_box(k, d)).unwrap();
+        }
+        assert!(child.wait().unwrap().success());
+
+        let (timed, count) = ring.snapshot_timed().expect("timed snapshot");
+        assert_eq!(count, 1);
+        let sys_pcm = vec![0.1_f32; 48_000 * 2 * 2];
+        let mic_pcm = vec![-0.05_f32; 48_000 * 2 * 2];
+        let items: Vec<_> = timed
+            .into_iter()
+            .map(|s| (s, sys_pcm.clone(), Some(mic_pcm.clone())))
+            .collect();
+
+        let out_file = env::temp_dir().join(format!("monocap_mux_test_{}.mp4", std::process::id()));
+        let size = mux_timed_segments_to_file(&ffmpeg, &items, &out_file).expect("decoupled mux ok");
+        assert!(size > 4096);
+        let info = Command::new(&ffmpeg)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-hide_banner", "-i"])
+            .arg(&out_file)
+            .output()
+            .unwrap();
+        let probe = String::from_utf8_lossy(&info.stderr);
+        assert!(probe.contains("60 fps"), "expected 60 fps in probe:\n{probe}");
+        assert!(probe.contains("Stream #0:1"), "missing All track:\n{probe}");
+        assert!(probe.contains("Stream #0:2"), "missing Games track:\n{probe}");
+        assert!(probe.contains("Stream #0:3"), "missing Mic track:\n{probe}");
         let _ = fs::remove_file(&out_file);
     }
 }

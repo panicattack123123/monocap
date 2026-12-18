@@ -1,4 +1,5 @@
-//! Non-activating Win32 OSD toast (`mono` style) shown top-center on the active monitor.
+//! Non-activating Win32 OSD toast (`mono` style) with per-pixel alpha (`UpdateLayeredWindow`)
+//! and smooth 120 Hz slide+fade animation, shown top-center on the active monitor.
 
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -6,33 +7,33 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateRoundRectRgn,
-    DeleteDC, DeleteObject, EndPaint, GdiFlush, GetDC, GetMonitorInfoW, InvalidateRect,
-    MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-    SetWindowRgn, TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
-    DIB_RGB_COLORS, HBITMAP, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, GdiFlush, GetDC,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject, SetBkMode,
+    SetTextColor, TextOutW, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BLENDFUNCTION, CLEARTYPE_QUALITY, DIB_RGB_COLORS, HBITMAP, HDC, HFONT, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    GetWindowLongPtrW, KillTimer, PostMessageW, RegisterClassW, SetLayeredWindowAttributes,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
-    GWLP_USERDATA, HWND_TOPMOST, LWA_ALPHA, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_APP, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_NCCREATE, WM_PAINT,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    GetWindowLongPtrW, KillTimer, PostMessageW, RegisterClassW, SetTimer, SetWindowLongPtrW,
+    ShowWindow, TranslateMessage, UpdateLayeredWindow, CREATESTRUCTW, GWLP_USERDATA, MSG,
+    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_CREATE, WM_DESTROY, WM_ERASEBKGND,
+    WM_NCCREATE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::annotate::{draw_ellipse_aa, draw_filled_circle_aa};
 
 const TOAST_W: i32 = 224;
 const TOAST_H: i32 = 38;
-const HOLD_MS: u64 = 1850;
-const FADE_MS: u64 = 250;
+const IN_MS: u64 = 150;
+const HOLD_MS: u64 = 1500;
+const OUT_MS: u64 = 180;
 const TIMER_ID: usize = 1;
+const TIMER_INTERVAL_MS: u32 = 8;
 const WM_SHOW_OSD: u32 = WM_APP + 10;
 
 struct OsdShared {
@@ -72,6 +73,12 @@ struct OsdState {
     bmp: HBITMAP,
     old_bmp: HGDIOBJ,
     bits: *mut u8,
+    text_dc: HDC,
+    text_bmp: HBITMAP,
+    old_text_bmp: HGDIOBJ,
+    text_bits: *mut u8,
+    target_x: i32,
+    target_y: i32,
     visible: bool,
 }
 
@@ -81,6 +88,11 @@ impl Drop for OsdState {
             SelectObject(self.mem_dc, self.old_bmp);
             DeleteObject(self.bmp);
             DeleteDC(self.mem_dc);
+
+            SelectObject(self.text_dc, self.old_text_bmp);
+            DeleteObject(self.text_bmp);
+            DeleteDC(self.text_dc);
+
             if !self.font.is_null() {
                 DeleteObject(self.font);
             }
@@ -101,12 +113,17 @@ unsafe fn create_toast_dib(dc: HDC) -> (HBITMAP, *mut u8) {
     (bmp, bits as *mut u8)
 }
 
-fn render_aa_toast_bg_and_logo(bgra: &mut [u8]) {
+unsafe fn render_osd_frame(st: &mut OsdState, label: &str) {
+    let len = (TOAST_W * TOAST_H * 4) as usize;
+    let bgra = std::slice::from_raw_parts_mut(st.bits, len);
+    let text_buf = std::slice::from_raw_parts_mut(st.text_bits, len);
+
+    // 1. Render per-pixel premultiplied rounded-rect SDF (#0A0A0A fill, #262626 1px border, transparent outside)
     let w = TOAST_W as f32;
     let h = TOAST_H as f32;
     let hw = w * 0.5 - 0.5;
     let hh = h * 0.5 - 0.5;
-    let r = 8.5_f32;
+    let r = 9.0_f32;
     let cx = w * 0.5;
     let cy = h * 0.5;
 
@@ -120,23 +137,98 @@ fn render_aa_toast_bg_and_logo(bgra: &mut [u8]) {
             let oy = dy.max(0.0);
             let sdf = (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - r;
 
-            // Smooth border (#242424 = 36) over dark canvas (#0A0A0A = 10)
-            let border_cov = (1.0 - (sdf + 0.2).abs()).clamp(0.0, 1.0);
-            let v = (10.0 * (1.0 - border_cov) + 38.0 * border_cov).round() as u8;
+            let shape_cov = (0.5 - sdf).clamp(0.0, 1.0);
             let idx = ((y * TOAST_W + x) * 4) as usize;
+            if shape_cov <= 0.002 {
+                bgra[idx] = 0;
+                bgra[idx + 1] = 0;
+                bgra[idx + 2] = 0;
+                bgra[idx + 3] = 0;
+                continue;
+            }
+            let border_cov = (1.0 - (sdf + 0.35).abs()).clamp(0.0, 1.0);
+            let rgb = 10.0 * (1.0 - border_cov) + 38.0 * border_cov;
+            let a = (shape_cov * 255.0).round() as u8;
+            let v = (rgb * shape_cov).round() as u8;
             bgra[idx] = v;
             bgra[idx + 1] = v;
             bgra[idx + 2] = v;
-            bgra[idx + 3] = 255;
+            bgra[idx + 3] = a;
         }
     }
 
-    // Anti-aliased monocap ring + center dot logo
+    // 2. Anti-aliased monocap ring + center dot logo
     let uw = TOAST_W as u32;
     let uh = TOAST_H as u32;
     let fg = [240, 240, 240];
     draw_ellipse_aa(bgra, uw, uh, 15.5, 11.5, 30.5, 26.5, fg, 2.0);
     draw_filled_circle_aa(bgra, uw, uh, 23.0, 19.0, 3.0, fg);
+
+    // 3. Render text into scratch DIB and alpha-composite onto premultiplied bgra
+    text_buf.fill(0);
+    let wide: Vec<u16> = label.encode_utf16().collect();
+    let old_font = SelectObject(st.text_dc, st.font);
+    SetBkMode(st.text_dc, TRANSPARENT as i32);
+    SetTextColor(st.text_dc, 0x00FF_FFFF as COLORREF);
+    TextOutW(st.text_dc, 40, 10, wide.as_ptr(), wide.len() as i32);
+    SelectObject(st.text_dc, old_font);
+    GdiFlush();
+
+    for i in (0..len).step_by(4) {
+        let cov = text_buf[i + 1];
+        if cov > 0 {
+            let ta = cov as f32 / 255.0;
+            let inv = 1.0 - ta;
+            let fg_v = 240.0 * ta;
+            bgra[i] = (bgra[i] as f32 * inv + fg_v + 0.5).min(255.0) as u8;
+            bgra[i + 1] = (bgra[i + 1] as f32 * inv + fg_v + 0.5).min(255.0) as u8;
+            bgra[i + 2] = (bgra[i + 2] as f32 * inv + fg_v + 0.5).min(255.0) as u8;
+            bgra[i + 3] = 255;
+        }
+    }
+}
+
+unsafe fn active_monitor_target() -> (i32, i32) {
+    let fg = GetForegroundWindow();
+    let hmon = if !fg.is_null() {
+        MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+    } else {
+        MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST)
+    };
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(hmon, &mut mi) != 0 {
+        let r = mi.rcMonitor;
+        (r.left + (r.right - r.left - TOAST_W) / 2, r.top + 20)
+    } else {
+        (40, 20)
+    }
+}
+
+unsafe fn apply_layered(hwnd: HWND, st: &OsdState, y: i32, alpha: u8) {
+    let mut pt_dst = POINT { x: st.target_x, y };
+    let mut sz = SIZE {
+        cx: TOAST_W,
+        cy: TOAST_H,
+    };
+    let mut pt_src = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: alpha,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    UpdateLayeredWindow(
+        hwnd,
+        null_mut(),
+        &mut pt_dst,
+        &mut sz,
+        st.mem_dc,
+        &mut pt_src,
+        0,
+        &blend,
+        ULW_ALPHA,
+    );
 }
 
 unsafe fn run_osd_window() {
@@ -158,12 +250,22 @@ unsafe fn run_osd_window() {
 
     let screen_dc = GetDC(null_mut());
     let mem_dc = CreateCompatibleDC(screen_dc);
+    let text_dc = CreateCompatibleDC(screen_dc);
     let (bmp, bits) = create_toast_dib(screen_dc);
+    let (text_bmp, text_bits) = create_toast_dib(screen_dc);
     ReleaseDC(null_mut(), screen_dc);
-    if mem_dc.is_null() || bmp.is_null() || bits.is_null() {
+
+    if mem_dc.is_null()
+        || text_dc.is_null()
+        || bmp.is_null()
+        || text_bmp.is_null()
+        || bits.is_null()
+        || text_bits.is_null()
+    {
         return;
     }
     let old_bmp = SelectObject(mem_dc, bmp);
+    let old_text_bmp = SelectObject(text_dc, text_bmp);
 
     let font_name: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
     let font = CreateFontW(
@@ -189,6 +291,12 @@ unsafe fn run_osd_window() {
         bmp,
         old_bmp,
         bits,
+        text_dc,
+        text_bmp,
+        old_text_bmp,
+        text_bits,
+        target_x: 0,
+        target_y: 20,
         visible: false,
     });
     let state_ptr: *mut OsdState = Box::into_raw(state);
@@ -212,8 +320,6 @@ unsafe fn run_osd_window() {
         return;
     }
 
-    let rgn = CreateRoundRectRgn(0, 0, TOAST_W + 1, TOAST_H + 1, 10, 10);
-    SetWindowRgn(hwnd, rgn, 1);
     OSD_HWND.store(hwnd as isize, Ordering::Release);
     PostMessageW(hwnd, WM_SHOW_OSD, 0, 0);
 
@@ -225,32 +331,6 @@ unsafe fn run_osd_window() {
 
     OSD_HWND.store(0, Ordering::Release);
     drop(Box::from_raw(state_ptr));
-}
-
-unsafe fn position_on_active_monitor(hwnd: HWND) {
-    let fg = GetForegroundWindow();
-    let hmon = if !fg.is_null() {
-        MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
-    } else {
-        MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST)
-    };
-    let mut mi: MONITORINFO = std::mem::zeroed();
-    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    let (x, y) = if GetMonitorInfoW(hmon, &mut mi) != 0 {
-        let r = mi.rcMonitor;
-        (r.left + (r.right - r.left - TOAST_W) / 2, r.top + 20)
-    } else {
-        (40, 20)
-    };
-    SetWindowPos(
-        hwnd,
-        HWND_TOPMOST,
-        x,
-        y,
-        TOAST_W,
-        TOAST_H,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-    );
 }
 
 unsafe extern "system" fn osd_wndproc(
@@ -275,12 +355,32 @@ unsafe extern "system" fn osd_wndproc(
         WM_CREATE => 0,
         WM_ERASEBKGND => 1,
         WM_SHOW_OSD => {
-            position_on_active_monitor(hwnd);
-            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let was_visible = st.visible;
+            let (tx, ty) = active_monitor_target();
+            st.target_x = tx;
+            st.target_y = ty;
+
+            let label = OSD_SHARED
+                .get()
+                .and_then(|m| {
+                    m.lock().ok().map(|mut g| {
+                        if was_visible {
+                            g.shown_at = Instant::now() - Duration::from_millis(IN_MS);
+                        }
+                        g.text.clone()
+                    })
+                })
+                .unwrap_or_default();
+
+            render_osd_frame(st, &label);
+            if was_visible {
+                apply_layered(hwnd, st, st.target_y, 255);
+            } else {
+                apply_layered(hwnd, st, st.target_y - 14, 0);
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
             st.visible = true;
-            InvalidateRect(hwnd, null(), 0);
-            SetTimer(hwnd, TIMER_ID, 16, None);
+            SetTimer(hwnd, TIMER_ID, TIMER_INTERVAL_MS, None);
             0
         }
         WM_TIMER => {
@@ -293,41 +393,29 @@ unsafe extern "system" fn osd_wndproc(
                 .and_then(|m| m.lock().ok().map(|g| g.shown_at.elapsed()))
                 .unwrap_or_else(|| Duration::from_secs(10));
             let ms = elapsed.as_millis() as u64;
-            if ms < HOLD_MS {
-                return 0;
-            }
-            let fade_elapsed = ms - HOLD_MS;
-            if fade_elapsed >= FADE_MS {
-                KillTimer(hwnd, TIMER_ID);
-                ShowWindow(hwnd, SW_HIDE);
-                st.visible = false;
+
+            if ms < IN_MS {
+                let p = ms as f32 / IN_MS as f32;
+                let ease_out = 1.0 - (1.0 - p).powi(3);
+                let y = st.target_y - ((1.0 - ease_out) * 14.0).round() as i32;
+                let alpha = (255.0 * ease_out).round() as u8;
+                apply_layered(hwnd, st, y, alpha);
+            } else if ms < IN_MS + HOLD_MS {
+                apply_layered(hwnd, st, st.target_y, 255);
             } else {
-                let alpha = (255.0 * (1.0 - (fade_elapsed as f32 / FADE_MS as f32))).round() as u8;
-                SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+                let out_ms = ms - IN_MS - HOLD_MS;
+                if out_ms >= OUT_MS {
+                    KillTimer(hwnd, TIMER_ID);
+                    ShowWindow(hwnd, SW_HIDE);
+                    st.visible = false;
+                } else {
+                    let p = out_ms as f32 / OUT_MS as f32;
+                    let ease_in = p * p;
+                    let y = st.target_y - (ease_in * 9.0).round() as i32;
+                    let alpha = (255.0 * (1.0 - ease_in)).round() as u8;
+                    apply_layered(hwnd, st, y, alpha);
+                }
             }
-            0
-        }
-        WM_PAINT => {
-            let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-
-            GdiFlush();
-            let bgra = std::slice::from_raw_parts_mut(st.bits, (TOAST_W * TOAST_H * 4) as usize);
-            render_aa_toast_bg_and_logo(bgra);
-
-            let label = OSD_SHARED
-                .get()
-                .and_then(|m| m.lock().ok().map(|g| g.text.clone()))
-                .unwrap_or_default();
-            let wide: Vec<u16> = label.encode_utf16().collect();
-            let old_font = SelectObject(st.mem_dc, st.font);
-            SetBkMode(st.mem_dc, TRANSPARENT as i32);
-            SetTextColor(st.mem_dc, 0x00F0_F0F0 as COLORREF);
-            TextOutW(st.mem_dc, 40, 10, wide.as_ptr(), wide.len() as i32);
-            SelectObject(st.mem_dc, old_font);
-
-            BitBlt(hdc, 0, 0, TOAST_W, TOAST_H, st.mem_dc, 0, 0, SRCCOPY);
-            EndPaint(hwnd, &ps);
             0
         }
         WM_DESTROY => 0,

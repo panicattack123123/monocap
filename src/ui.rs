@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use crate::audio::{list_audio_devices, AudioDeviceItem, CaptureKind};
-use crate::config::{AppConfig, HotkeySpec};
+use crate::config::{is_release_newer, AppConfig, HotkeySpec, DISPLAY_VERSION};
 use crate::display::{pick_folder_dialog, probe_hardware, DisplayTarget};
 use crate::i18n::Lang;
 use crate::screenshot::copy_png_file_to_clipboard;
@@ -150,7 +150,7 @@ impl MonocapApp {
             let ctx_u = cc.egui_ctx.clone();
             UpdaterHandle::spawn(
                 "panicattack123123/monocap",
-                env!("CARGO_PKG_VERSION"),
+                DISPLAY_VERSION,
                 move || c_en.config.lock().map(|s| s.check_updates).unwrap_or(true),
                 move || c_stop.stop.load(Ordering::Relaxed),
                 move || {
@@ -160,7 +160,7 @@ impl MonocapApp {
                 },
             )
         } else {
-            UpdaterHandle::disabled("panicattack123123/monocap", env!("CARGO_PKG_VERSION"))
+            UpdaterHandle::disabled("panicattack123123/monocap", DISPLAY_VERSION)
         };
 
         Self {
@@ -421,7 +421,8 @@ impl MonocapApp {
                         }
                     }
 
-                    if let Some(info) = self.updater.snapshot().info {
+                    if let Some(mut info) = self.updater.snapshot().info {
+                        info.is_newer = is_release_newer(&info.latest_tag, DISPLAY_VERSION);
                         update_badge_button(
                             ui,
                             &info,
@@ -775,18 +776,33 @@ impl MonocapApp {
                 for item in items.iter().take(5) {
                     ui.horizontal(|ui| {
                         mini_tag(ui, if item.is_clip { "MP4" } else { "PNG" });
-                        let label_resp = ui.add(
-                            egui::Label::new(
-                                RichText::new(&item.label)
-                                    .font(FontId::new(12.0, FontFamily::Proportional))
-                                    .color(TEXT_PRIMARY),
+                        let label_resp = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(&item.label)
+                                        .font(FontId::new(12.0, FontFamily::Proportional))
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .truncate()
+                                .sense(Sense::click()),
                             )
-                            .truncate()
-                            .sense(Sense::click()),
-                        );
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(l.pick("Открыть файл", "Open file"));
+                        if label_resp.hovered() {
+                            let r = label_resp.rect;
+                            ui.painter().hline(
+                                r.left()..=r.right(),
+                                r.bottom(),
+                                Stroke::new(1.0_f32, TEXT_SECONDARY),
+                            );
+                        }
                         if label_resp.clicked() {
                             if let Some(ref p) = item.path {
-                                open_path(p);
+                                if p.exists() {
+                                    open_path(p);
+                                } else {
+                                    self.show_toast(l.pick("Файл не найден", "File not found"));
+                                }
                             }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1313,32 +1329,36 @@ impl MonocapApp {
                 .inner_margin(Margin::symmetric(10.0, 7.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        let newer = upd
+                            .info
+                            .as_ref()
+                            .is_some_and(|info| is_release_newer(&info.latest_tag, DISPLAY_VERSION));
                         let status_line = if upd.checking {
                             format!(
                                 "v{} · {}",
-                                env!("CARGO_PKG_VERSION"),
+                                DISPLAY_VERSION,
                                 l.pick("Проверка…", "Checking…")
                             )
                         } else if let Some(ref info) = upd.info {
-                            if info.is_newer {
+                            if newer {
                                 format!(
                                     "v{} → {} {}",
-                                    env!("CARGO_PKG_VERSION"),
+                                    DISPLAY_VERSION,
                                     l.pick("Доступна", "Available"),
                                     info.latest_tag
                                 )
                             } else {
                                 format!(
                                     "v{} · {}",
-                                    env!("CARGO_PKG_VERSION"),
+                                    DISPLAY_VERSION,
                                     l.pick("Актуальная версия", "Up to date")
                                 )
                             }
                         } else if let Some(ref err) = upd.last_error {
                             let short: String = err.chars().take(28).collect();
-                            format!("v{} · {short}", env!("CARGO_PKG_VERSION"))
+                            format!("v{} · {short}", DISPLAY_VERSION)
                         } else {
-                            format!("v{}", env!("CARGO_PKG_VERSION"))
+                            format!("v{}", DISPLAY_VERSION)
                         };
                         ui.label(
                             RichText::new(status_line)
@@ -1357,7 +1377,7 @@ impl MonocapApp {
                                 self.updater.check_now();
                             }
                             if let Some(ref info) = upd.info {
-                                if info.is_newer {
+                                if newer {
                                     if info.latest_tag != self.draft.skipped_update_tag
                                         && ui.add(secondary_btn(l.pick("Скрыть", "Dismiss"), 22.0)).clicked()
                                     {

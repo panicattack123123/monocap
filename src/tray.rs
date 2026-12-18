@@ -29,13 +29,13 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowsHookExW, TrackPopupMenu, TranslateMessage,
-    UnhookWindowsHookEx, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO, KBDLLHOOKSTRUCT,
-    LLKHF_ALTDOWN, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_NCCREATE, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WNDCLASSW,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, SetWindowsHookExW, TrackPopupMenu,
+    TranslateMessage, UnhookWindowsHookEx, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO,
+    KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON,
+    SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_NCCREATE, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
 };
 
 use crate::config::{AppConfig, HotkeySpec};
@@ -638,19 +638,24 @@ impl AppCore {
 pub fn open_path(path: &Path) {
     if path.extension().is_none() {
         let _ = fs::create_dir_all(path);
+    } else if !path.exists() {
+        return;
     }
-    let verb = to_wide("open");
-    let target = to_wide(&path.to_string_lossy());
-    unsafe {
-        ShellExecuteW(
-            null_mut(),
-            verb.as_ptr(),
-            target.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        );
-    }
+    let path_buf = path.to_path_buf();
+    thread::spawn(move || {
+        let verb = to_wide("open");
+        let target = to_wide(&path_buf.to_string_lossy());
+        unsafe {
+            ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    });
 }
 
 struct ToastMsg {
@@ -1017,13 +1022,13 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
-/// Generates a crisp 16x16 monochrome tray icon (white ring + center dot when recording).
+/// Generates a crisp anti-aliased monochrome tray icon scaled to `SM_CXSMICON` (min 32x32).
 unsafe fn create_tray_icon(active: bool) -> HICON {
-    const N: i32 = 16;
+    let n = GetSystemMetrics(SM_CXSMICON).max(32);
     let mut bmi: BITMAPINFO = std::mem::zeroed();
     bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    bmi.bmiHeader.biWidth = N;
-    bmi.bmiHeader.biHeight = -N;
+    bmi.bmiHeader.biWidth = n;
+    bmi.bmiHeader.biHeight = -n;
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
@@ -1034,29 +1039,45 @@ unsafe fn create_tray_icon(active: bool) -> HICON {
         return null_mut();
     }
 
-    let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, (N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            let dx = x as f32 - 7.5;
-            let dy = y as f32 - 7.5;
+    let nf = n as f32;
+    let center = (nf - 1.0) * 0.5;
+    let ring_r = nf * 0.39;
+    let ring_half = nf * 0.085;
+    let dot_r = nf * 0.185;
+    let shade: u8 = if active { 245 } else { 140 };
+
+    let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, (n * n * 4) as usize);
+    for y in 0..n {
+        let dy = y as f32 - center;
+        for x in 0..n {
+            let dx = x as f32 - center;
             let r = (dx * dx + dy * dy).sqrt();
-            let idx = ((y * N + x) * 4) as usize;
-            let (b, g, red, a) = if (5.3..=7.2).contains(&r) {
-                if active { (245, 245, 245, 255) } else { (130, 130, 130, 255) }
-            } else if active && r <= 3.1 {
-                (255, 255, 255, 255)
+            let ring_cov = (ring_half + 0.6 - (r - ring_r).abs()).clamp(0.0, 1.0);
+            let dot_cov = if active {
+                (dot_r + 0.6 - r).clamp(0.0, 1.0)
             } else {
-                (0, 0, 0, 0)
+                0.0
             };
-            pixels[idx] = b;
-            pixels[idx + 1] = g;
-            pixels[idx + 2] = red;
-            pixels[idx + 3] = a;
+            let cov = ring_cov.max(dot_cov);
+            let idx = ((y * n + x) * 4) as usize;
+            if cov > 0.002 {
+                let c = if dot_cov > ring_cov { 255 } else { shade };
+                pixels[idx] = c;
+                pixels[idx + 1] = c;
+                pixels[idx + 2] = c;
+                pixels[idx + 3] = (cov * 255.0).round() as u8;
+            } else {
+                pixels[idx] = 0;
+                pixels[idx + 1] = 0;
+                pixels[idx + 2] = 0;
+                pixels[idx + 3] = 0;
+            }
         }
     }
 
-    let mask_bits = [0u8; 32];
-    let mask_bmp = CreateBitmap(N, N, 1, 1, mask_bits.as_ptr() as *const _);
+    let mask_stride = (((n + 31) / 32) * 4) as usize;
+    let mask_bits = vec![0u8; mask_stride * (n as usize)];
+    let mask_bmp = CreateBitmap(n, n, 1, 1, mask_bits.as_ptr() as *const _);
     let info = ICONINFO {
         fIcon: 1,
         xHotspot: 0,
@@ -1070,27 +1091,30 @@ unsafe fn create_tray_icon(active: bool) -> HICON {
     icon
 }
 
-/// Generates a crisp 64x64 RGBA monochrome app icon for the eframe viewport.
+/// Generates an anti-aliased 64x64 RGBA monochrome app icon for the eframe viewport.
 pub fn build_app_icon_rgba() -> Vec<u8> {
     const N: usize = 64;
     let mut out = vec![0u8; N * N * 4];
     for y in 0..N {
+        let dy = y as f32 - 31.5;
         for x in 0..N {
             let dx = x as f32 - 31.5;
-            let dy = y as f32 - 31.5;
             let r = (dx * dx + dy * dy).sqrt();
+            let plate_cov = (31.0 - r).clamp(0.0, 1.0);
             let idx = (y * N + x) * 4;
-            if (21.0..=27.5).contains(&r) || r <= 11.5 {
-                out[idx] = 250;
-                out[idx + 1] = 250;
-                out[idx + 2] = 250;
-                out[idx + 3] = 255;
-            } else if r < 30.5 {
-                out[idx] = 17;
-                out[idx + 1] = 17;
-                out[idx + 2] = 20;
-                out[idx + 3] = 255;
+            if plate_cov <= 0.002 {
+                continue;
             }
+            let ring_cov = (3.4 - (r - 24.25).abs()).clamp(0.0, 1.0);
+            let dot_cov = (12.0 - r).clamp(0.0, 1.0);
+            let fg_cov = ring_cov.max(dot_cov);
+            let cr = (17.0 * (1.0 - fg_cov) + 250.0 * fg_cov).round() as u8;
+            let cg = (17.0 * (1.0 - fg_cov) + 250.0 * fg_cov).round() as u8;
+            let cb = (20.0 * (1.0 - fg_cov) + 250.0 * fg_cov).round() as u8;
+            out[idx] = cr;
+            out[idx + 1] = cg;
+            out[idx + 2] = cb;
+            out[idx + 3] = (plate_cov * 255.0).round() as u8;
         }
     }
     out

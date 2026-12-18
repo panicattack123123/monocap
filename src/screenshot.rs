@@ -795,7 +795,31 @@ fn run_region_overlay() -> Result<Option<ImageBgra>, String> {
         let (back_bmp, back_bits) = create_topdown_dib(back_dc, vw, vh);
         ReleaseDC(null_mut(), screen_dc);
 
-        if bright_bmp.is_null() || dim_bmp.is_null() || back_bmp.is_null() || back_bits.is_null() {
+        if bright_bmp.is_null()
+            || dim_bmp.is_null()
+            || back_bmp.is_null()
+            || bright_bits.is_null()
+            || dim_bits.is_null()
+            || back_bits.is_null()
+        {
+            if !bright_bmp.is_null() {
+                DeleteObject(bright_bmp);
+            }
+            if !dim_bmp.is_null() {
+                DeleteObject(dim_bmp);
+            }
+            if !back_bmp.is_null() {
+                DeleteObject(back_bmp);
+            }
+            if !bright_dc.is_null() {
+                DeleteDC(bright_dc);
+            }
+            if !dim_dc.is_null() {
+                DeleteDC(dim_dc);
+            }
+            if !back_dc.is_null() {
+                DeleteDC(back_dc);
+            }
             return Err("Failed to allocate overlay bitmaps".to_string());
         }
 

@@ -96,6 +96,28 @@ pub fn vk_name(vk: u32) -> String {
     }
 }
 
+pub const DISPLAY_VERSION: &str = "0.4.0b";
+
+fn parse_tag_version(s: &str) -> (u32, u32, u32, String) {
+    let clean = s.trim().trim_start_matches(['v', 'V']);
+    let main = clean.split('-').next().unwrap_or(clean);
+    let mut parts = main.split('.');
+    let major = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    let patch_raw = parts.next().unwrap_or("0");
+    let digit_len = patch_raw
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    let patch = patch_raw[..digit_len].parse::<u32>().unwrap_or(0);
+    let suffix = patch_raw[digit_len..].to_ascii_lowercase();
+    (major, minor, patch, suffix)
+}
+
+pub fn is_release_newer(latest_tag: &str, current: &str) -> bool {
+    parse_tag_version(latest_tag) > parse_tag_version(current)
+}
+
 fn default_chime_volume() -> f32 {
     1.0
 }
@@ -323,5 +345,14 @@ mod tests {
         assert_eq!(vk_name(0x60), "Num0");
         assert_eq!(vk_name(0x7C), "F13");
         assert!(cfg.check_updates);
+    }
+
+    #[test]
+    fn release_version_suffix_comparison() {
+        assert!(!is_release_newer("v0.4.0", DISPLAY_VERSION));
+        assert!(!is_release_newer("v0.4.0a", DISPLAY_VERSION));
+        assert!(!is_release_newer("v0.4.0b", DISPLAY_VERSION));
+        assert!(is_release_newer("v0.4.0c", DISPLAY_VERSION));
+        assert!(is_release_newer("v0.4.1", DISPLAY_VERSION));
     }
 }

@@ -262,6 +262,18 @@ unsafe fn run_osd_window() {
         || bits.is_null()
         || text_bits.is_null()
     {
+        if !bmp.is_null() {
+            DeleteObject(bmp);
+        }
+        if !text_bmp.is_null() {
+            DeleteObject(text_bmp);
+        }
+        if !mem_dc.is_null() {
+            DeleteDC(mem_dc);
+        }
+        if !text_dc.is_null() {
+            DeleteDC(text_dc);
+        }
         return;
     }
     let old_bmp = SelectObject(mem_dc, bmp);

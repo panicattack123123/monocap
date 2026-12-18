@@ -9,6 +9,7 @@ mod display;
 mod i18n;
 mod replay;
 mod screenshot;
+mod toast;
 mod tray;
 mod ui;
 

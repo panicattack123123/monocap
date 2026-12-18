@@ -421,14 +421,15 @@ impl AppCore {
     }
 
     pub fn trigger_save_replay(self: &Arc<Self>) {
-        let (clips_dir, play_sound, lang) = self
+        let (clips_dir, play_sound, chime_vol, lang) = self
             .config
             .lock()
-            .map(|c| (c.clips_path(), c.save_sound, c.lang))
+            .map(|c| (c.clips_path(), c.save_sound, c.save_chime_volume, c.lang))
             .unwrap_or_else(|_| {
                 (
                     crate::config::default_clips_dir(),
                     true,
+                    1.0,
                     crate::i18n::Lang::default(),
                 )
             });
@@ -438,8 +439,9 @@ impl AppCore {
             r.save_async(clips_dir, move |done| match done {
                 Ok((path, secs, bytes)) => {
                     if play_sound {
-                        crate::audio::play_save_chime();
+                        crate::audio::play_save_chime(chime_vol);
                     }
+                    crate::toast::show_replay_saved(lang.pick("Откат сохранён", "Replay saved"));
                     let name = path
                         .file_name()
                         .and_then(|s| s.to_str())

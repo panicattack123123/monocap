@@ -115,7 +115,11 @@ pub fn vk_name(vk: u32) -> String {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn default_chime_volume() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub lang: Lang,
@@ -141,6 +145,8 @@ pub struct AppConfig {
     pub notifications: bool,
     #[serde(default = "default_true")]
     pub save_sound: bool,
+    #[serde(default = "default_chime_volume")]
+    pub save_chime_volume: f32,
     #[serde(default = "default_true")]
     pub check_updates: bool,
     #[serde(default)]
@@ -171,6 +177,7 @@ impl Default for AppConfig {
             screenshots_dir: default_screenshots_dir().to_string_lossy().into_owned(),
             notifications: true,
             save_sound: true,
+            save_chime_volume: 1.0,
             check_updates: true,
             skipped_update_tag: String::new(),
             hk_replay: HotkeySpec {
@@ -241,6 +248,10 @@ impl AppConfig {
         self.cqp = self.cqp.clamp(12, 32);
         self.fps = if self.fps <= 30 { 30 } else { 60 };
         self.mic_gain_pct = self.mic_gain_pct.clamp(25, 300);
+        if !self.save_chime_volume.is_finite() {
+            self.save_chime_volume = 1.0;
+        }
+        self.save_chime_volume = self.save_chime_volume.clamp(0.0, 1.0);
         if self.clips_dir.trim().is_empty() {
             self.clips_dir = default_clips_dir().to_string_lossy().into_owned();
         }

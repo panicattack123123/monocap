@@ -1239,6 +1239,21 @@ impl MonocapApp {
             {
                 changed = true;
             }
+            ui.add_enabled_ui(self.draft.save_sound, |ui| {
+                setting_row(
+                    ui,
+                    l.pick("Громкость звука", "Chime volume"),
+                    |ui| {
+                        let sl = ui.add(
+                            egui::Slider::new(&mut self.draft.save_chime_volume, 0.0..=1.0)
+                                .custom_formatter(|v, _| format!("{}%", (v * 100.0).round() as u8)),
+                        );
+                        if sl.changed() {
+                            changed = true;
+                        }
+                    },
+                );
+            });
             if ui
                 .checkbox(
                     &mut self.autostart,

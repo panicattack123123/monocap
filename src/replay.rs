@@ -970,6 +970,12 @@ fn supervisor_loop(
             sleep_interruptible(&stop, Duration::from_secs(2));
         } else {
             // Normal recovery after Alt+Tab / fullscreen mode switch (keeps prior compatible segments).
+            // Reset any temporary CPU/x264 fallback after a working run so GPU zero-copy can resume.
+            if got_fragment && started_at.elapsed() >= Duration::from_secs(30) {
+                force_hwdownload = false;
+                force_x264 = false;
+                quick_failures = 0;
+            }
             sleep_interruptible(&stop, Duration::from_millis(150));
         }
     }
@@ -1015,7 +1021,10 @@ fn build_capture_command(
 
     let gop = (params.fps * FRAGMENT_SECS as u32).to_string();
     let qp = params.cqp.to_string();
-    let dda = format!("ddagrab=output_idx={output_idx}:framerate={}:draw_mouse=1", params.fps);
+    let dda = format!(
+        "ddagrab=output_idx={output_idx}:framerate={}:draw_mouse=1:dup_frames=1",
+        params.fps
+    );
     // shortcut: scale_d3d11 fails with E_INVALIDARG (80070057) on ddagrab frames and d3d11va->cuda hwmap
     // is unimplemented in FFmpeg; hwdownload+scale guarantees true 16:9 pixels for Discord/Telegram.
     let v_filter = if zero_copy {
@@ -1053,13 +1062,12 @@ fn build_capture_command(
         VideoEncoder::NvencHevc => {
             cmd.args([
                 "-c:v", "hevc_nvenc",
-                "-preset", "p5",
+                "-preset", "p3",
                 "-tune", "hq",
                 "-rc", "constqp",
                 "-qp", &qp,
                 "-g", &gop,
-                "-bf", "2",
-                "-multipass", "qres",
+                "-bf", "0",
                 "-tag:v", "hvc1",
             ]);
         }

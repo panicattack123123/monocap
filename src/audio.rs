@@ -105,16 +105,76 @@ unsafe fn device_friendly_name(dev: &IMMDevice) -> Option<String> {
     name
 }
 
-/// Plays a subtle 65ms dual-tone confirmation chime in-memory (no external WAV file).
-pub fn play_save_chime() {
-    static WAV: OnceLock<Vec<u8>> = OnceLock::new();
-    let wav = WAV.get_or_init(build_chime_wav);
+const REPLAY_SAVED_WAV: &[u8] = include_bytes!("../assets/replay_saved.wav");
+
+/// Plays the confirmation sound in-memory via `PlaySoundW` with local 16-bit PCM volume scaling.
+pub fn play_save_chime(volume: f32) {
+    let vol = volume.clamp(0.0, 1.0);
+    if vol <= 0.001 {
+        return;
+    }
+
+    static SCALED_WAV: OnceLock<std::sync::Mutex<Vec<u8>>> = OnceLock::new();
+    let base: &[u8] = if REPLAY_SAVED_WAV.len() >= 44 {
+        REPLAY_SAVED_WAV
+    } else {
+        static FALLBACK: OnceLock<Vec<u8>> = OnceLock::new();
+        FALLBACK.get_or_init(build_chime_wav)
+    };
+
     unsafe {
-        PlaySoundW(
-            wav.as_ptr() as *const u16,
-            null_mut(),
-            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
-        );
+        if (vol - 1.0).abs() < 0.01 {
+            PlaySoundW(
+                base.as_ptr() as *const u16,
+                null_mut(),
+                SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+            );
+            return;
+        }
+
+        // Stop any active async playback before mutating the shared static buffer.
+        PlaySoundW(null(), null_mut(), 0);
+        let lock = SCALED_WAV.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        if let Ok(mut buf) = lock.lock() {
+            buf.clear();
+            buf.extend_from_slice(base);
+            scale_pcm16_wav_in_place(&mut buf, vol);
+            PlaySoundW(
+                buf.as_ptr() as *const u16,
+                null_mut(),
+                SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+            );
+        }
+    }
+}
+
+fn scale_pcm16_wav_in_place(wav: &mut [u8], vol: f32) {
+    if wav.len() < 12 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return;
+    }
+    let mut pos = 12usize;
+    let mut is_pcm16 = false;
+    while pos + 8 <= wav.len() {
+        let id = [wav[pos], wav[pos + 1], wav[pos + 2], wav[pos + 3]];
+        let size = u32::from_le_bytes([wav[pos + 4], wav[pos + 5], wav[pos + 6], wav[pos + 7]]) as usize;
+        let payload_start = pos + 8;
+        let payload_end = payload_start.saturating_add(size).min(wav.len());
+        if &id == b"fmt " && payload_end - payload_start >= 16 {
+            let fmt_tag = u16::from_le_bytes([wav[payload_start], wav[payload_start + 1]]);
+            let bits = u16::from_le_bytes([wav[payload_start + 14], wav[payload_start + 15]]);
+            is_pcm16 = fmt_tag == 1 && bits == 16;
+        } else if &id == b"data" && is_pcm16 {
+            for sample_bytes in wav[payload_start..payload_end].chunks_exact_mut(2) {
+                let s = i16::from_le_bytes([sample_bytes[0], sample_bytes[1]]);
+                let scaled = (s as f32 * vol)
+                    .round()
+                    .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                sample_bytes.copy_from_slice(&scaled.to_le_bytes());
+            }
+            break;
+        }
+        // RIFF chunks are word-aligned (padded to even byte boundary).
+        pos = payload_start.saturating_add(size + (size & 1));
     }
 }
 

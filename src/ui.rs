@@ -308,9 +308,8 @@ impl MonocapApp {
         if back_pressed {
             self.assign_hotkey(target, HotkeySpec::DISABLED);
             self.rebinding = None;
-            self.core.hotkeys_paused.store(false, Ordering::Relaxed);
             self.commit_draft();
-            self.core.post_reload_hotkeys();
+            self.core.set_hotkeys_suspended(false);
             self.show_toast(self.draft.lang.pick("Хоткей отключён", "Hotkey disabled"));
             return;
         }
@@ -349,9 +348,8 @@ impl MonocapApp {
 
         self.assign_hotkey(target, spec);
         self.rebinding = None;
-        self.core.hotkeys_paused.store(false, Ordering::Relaxed);
         self.commit_draft();
-        self.core.post_reload_hotkeys();
+        self.core.set_hotkeys_suspended(false);
         self.show_toast(format!(
             "{}: {}",
             self.draft.lang.pick("Назначено", "Bound"),

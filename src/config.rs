@@ -5,9 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_OEM_6, VK_SNAPSHOT,
-};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_OEM_6, VK_SNAPSHOT};
 
 use crate::i18n::Lang;
 
@@ -31,23 +29,6 @@ impl HotkeySpec {
 
     pub fn is_enabled(&self) -> bool {
         self.vk != 0
-    }
-
-    pub fn win32_mods(&self) -> u32 {
-        let mut m = MOD_NOREPEAT;
-        if self.ctrl {
-            m |= MOD_CONTROL;
-        }
-        if self.alt {
-            m |= MOD_ALT;
-        }
-        if self.shift {
-            m |= MOD_SHIFT;
-        }
-        if self.win {
-            m |= MOD_WIN;
-        }
-        m
     }
 
     pub fn label(&self) -> String {

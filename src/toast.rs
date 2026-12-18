@@ -6,12 +6,14 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
-    Ellipse, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow,
-    RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TextOutW, HFONT,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateRoundRectRgn,
+    DeleteDC, DeleteObject, EndPaint, GdiFlush, GetDC, GetMonitorInfoW, InvalidateRect,
+    MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+    SetWindowRgn, TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
+    DIB_RGB_COLORS, HBITMAP, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -23,6 +25,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
+
+use crate::annotate::{draw_ellipse_aa, draw_filled_circle_aa};
 
 const TOAST_W: i32 = 224;
 const TOAST_H: i32 = 38;
@@ -64,17 +68,75 @@ pub fn show_replay_saved(text: &str) {
 
 struct OsdState {
     font: HFONT,
+    mem_dc: HDC,
+    bmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    bits: *mut u8,
     visible: bool,
 }
 
 impl Drop for OsdState {
     fn drop(&mut self) {
         unsafe {
+            SelectObject(self.mem_dc, self.old_bmp);
+            DeleteObject(self.bmp);
+            DeleteDC(self.mem_dc);
             if !self.font.is_null() {
                 DeleteObject(self.font);
             }
         }
     }
+}
+
+unsafe fn create_toast_dib(dc: HDC) -> (HBITMAP, *mut u8) {
+    let mut bmi: BITMAPINFO = std::mem::zeroed();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = TOAST_W;
+    bmi.bmiHeader.biHeight = -TOAST_H;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    let mut bits = null_mut();
+    let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    (bmp, bits as *mut u8)
+}
+
+fn render_aa_toast_bg_and_logo(bgra: &mut [u8]) {
+    let w = TOAST_W as f32;
+    let h = TOAST_H as f32;
+    let hw = w * 0.5 - 0.5;
+    let hh = h * 0.5 - 0.5;
+    let r = 8.5_f32;
+    let cx = w * 0.5;
+    let cy = h * 0.5;
+
+    for y in 0..TOAST_H {
+        let py = y as f32 + 0.5;
+        let dy = (py - cy).abs() - (hh - r);
+        for x in 0..TOAST_W {
+            let px = x as f32 + 0.5;
+            let dx = (px - cx).abs() - (hw - r);
+            let ox = dx.max(0.0);
+            let oy = dy.max(0.0);
+            let sdf = (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - r;
+
+            // Smooth border (#242424 = 36) over dark canvas (#0A0A0A = 10)
+            let border_cov = (1.0 - (sdf + 0.2).abs()).clamp(0.0, 1.0);
+            let v = (10.0 * (1.0 - border_cov) + 38.0 * border_cov).round() as u8;
+            let idx = ((y * TOAST_W + x) * 4) as usize;
+            bgra[idx] = v;
+            bgra[idx + 1] = v;
+            bgra[idx + 2] = v;
+            bgra[idx + 3] = 255;
+        }
+    }
+
+    // Anti-aliased monocap ring + center dot logo
+    let uw = TOAST_W as u32;
+    let uh = TOAST_H as u32;
+    let fg = [240, 240, 240];
+    draw_ellipse_aa(bgra, uw, uh, 15.5, 11.5, 30.5, 26.5, fg, 2.0);
+    draw_filled_circle_aa(bgra, uw, uh, 23.0, 19.0, 3.0, fg);
 }
 
 unsafe fn run_osd_window() {
@@ -94,6 +156,15 @@ unsafe fn run_osd_window() {
     };
     RegisterClassW(&wc);
 
+    let screen_dc = GetDC(null_mut());
+    let mem_dc = CreateCompatibleDC(screen_dc);
+    let (bmp, bits) = create_toast_dib(screen_dc);
+    ReleaseDC(null_mut(), screen_dc);
+    if mem_dc.is_null() || bmp.is_null() || bits.is_null() {
+        return;
+    }
+    let old_bmp = SelectObject(mem_dc, bmp);
+
     let font_name: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
     let font = CreateFontW(
         16,
@@ -107,13 +178,17 @@ unsafe fn run_osd_window() {
         0,
         0,
         0,
-        0,
+        CLEARTYPE_QUALITY as u32,
         0,
         font_name.as_ptr(),
     );
 
     let state = Box::new(OsdState {
         font,
+        mem_dc,
+        bmp,
+        old_bmp,
+        bits,
         visible: false,
     });
     let state_ptr: *mut OsdState = Box::into_raw(state);
@@ -236,61 +311,22 @@ unsafe extern "system" fn osd_wndproc(
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
 
-            let bg_pen = CreatePen(PS_SOLID, 1, 0x0024_2424);
-            let bg_brush = CreateSolidBrush(0x000A_0A0A);
-            let op = SelectObject(hdc, bg_pen);
-            let ob = SelectObject(hdc, bg_brush);
-            RoundRect(hdc, 0, 0, TOAST_W, TOAST_H, 10, 10);
-            SelectObject(hdc, ob);
-            SelectObject(hdc, op);
-            DeleteObject(bg_brush);
-            DeleteObject(bg_pen);
-
-            // monocap ring + center dot logo on the left
-            let ring_pen = CreatePen(PS_SOLID, 2, 0x00F0_F0F0);
-            let ring_brush = CreateSolidBrush(0x000A_0A0A);
-            let op2 = SelectObject(hdc, ring_pen);
-            let ob2 = SelectObject(hdc, ring_brush);
-            Ellipse(hdc, 15, 11, 31, 27);
-            SelectObject(hdc, ob2);
-            SelectObject(hdc, op2);
-            DeleteObject(ring_brush);
-            DeleteObject(ring_pen);
-
-            let dot_pen = CreatePen(PS_SOLID, 1, 0x00F0_F0F0);
-            let dot_brush = CreateSolidBrush(0x00F0_F0F0);
-            let op3 = SelectObject(hdc, dot_pen);
-            let ob3 = SelectObject(hdc, dot_brush);
-            Ellipse(hdc, 20, 16, 26, 22);
-            SelectObject(hdc, ob3);
-            SelectObject(hdc, op3);
-            DeleteObject(dot_brush);
-            DeleteObject(dot_pen);
+            GdiFlush();
+            let bgra = std::slice::from_raw_parts_mut(st.bits, (TOAST_W * TOAST_H * 4) as usize);
+            render_aa_toast_bg_and_logo(bgra);
 
             let label = OSD_SHARED
                 .get()
                 .and_then(|m| m.lock().ok().map(|g| g.text.clone()))
                 .unwrap_or_default();
             let wide: Vec<u16> = label.encode_utf16().collect();
-            let old_font = SelectObject(hdc, st.font);
-            SetBkMode(hdc, TRANSPARENT as i32);
-            SetTextColor(hdc, 0x00F0_F0F0 as COLORREF);
-            let mut text_rect = RECT {
-                left: 40,
-                top: 10,
-                right: TOAST_W - 12,
-                bottom: TOAST_H - 8,
-            };
-            TextOutW(
-                hdc,
-                text_rect.left,
-                text_rect.top,
-                wide.as_ptr(),
-                wide.len() as i32,
-            );
-            let _ = &mut text_rect;
-            SelectObject(hdc, old_font);
+            let old_font = SelectObject(st.mem_dc, st.font);
+            SetBkMode(st.mem_dc, TRANSPARENT as i32);
+            SetTextColor(st.mem_dc, 0x00F0_F0F0 as COLORREF);
+            TextOutW(st.mem_dc, 40, 10, wide.as_ptr(), wide.len() as i32);
+            SelectObject(st.mem_dc, old_font);
 
+            BitBlt(hdc, 0, 0, TOAST_W, TOAST_H, st.mem_dc, 0, 0, SRCCOPY);
             EndPaint(hwnd, &ps);
             0
         }

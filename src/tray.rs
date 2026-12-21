@@ -47,6 +47,27 @@ const WM_TOAST: u32 = WM_APP + 2;
 const WM_RELOAD_HOTKEYS: u32 = WM_APP + 3;
 const WM_UPDATE_ICON: u32 = WM_APP + 4;
 const WM_SUSPEND_HOTKEYS: u32 = WM_APP + 5;
+const WM_SYNC_TRAY: u32 = WM_APP + 6;
+
+fn should_hide_tray() -> bool {
+    if std::env::args().any(|a| a == "--no-tray") {
+        return true;
+    }
+    unsafe {
+        let name = to_wide("Local\\monohub_hide_child_trays");
+        let h = windows_sys::Win32::System::Threading::OpenMutexW(
+            0x0010_0000,
+            0,
+            name.as_ptr(),
+        );
+        if !h.is_null() {
+            let _ = windows_sys::Win32::Foundation::CloseHandle(h);
+            true
+        } else {
+            false
+        }
+    }
+}
 
 const HK_REPLAY: i32 = 1;
 const HK_REGION: i32 = 2;
@@ -667,6 +688,7 @@ struct TrayHostState {
     core: Arc<AppCore>,
     icon_on: HICON,
     icon_off: HICON,
+    tray_shown: bool,
 }
 
 impl Drop for TrayHostState {
@@ -704,6 +726,7 @@ pub fn spawn_tray_and_hotkeys(core: Arc<AppCore>) -> JoinHandle<()> {
             core: core.clone(),
             icon_on: create_tray_icon(true),
             icon_off: create_tray_icon(false),
+            tray_shown: false,
         });
         let st_ptr: *mut TrayHostState = &mut *st;
 
@@ -728,11 +751,29 @@ pub fn spawn_tray_and_hotkeys(core: Arc<AppCore>) -> JoinHandle<()> {
 
         let (_, status) = core.replay_status();
         let l = core.lang();
-        add_tray_icon(
-            hwnd,
-            if status.running { st.icon_on } else { st.icon_off },
-            l.pick("monocap — откаты и скриншоты", "monocap — replays & screenshots"),
-        );
+        if !should_hide_tray() {
+            add_tray_icon(
+                hwnd,
+                if status.running { st.icon_on } else { st.icon_off },
+                l.pick("monocap — откаты и скриншоты", "monocap — replays & screenshots"),
+            );
+            st.tray_shown = true;
+        }
+
+        // Background watcher that syncs tray visibility with monohub every 1.5s
+        {
+            let core_w = core.clone();
+            let hwnd_raw = hwnd as isize;
+            thread::spawn(move || {
+                while !core_w.stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(1500));
+                    if core_w.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    PostMessageW(hwnd_raw as HWND, WM_SYNC_TRAY, 0, 0);
+                }
+            });
+        }
 
         HOOK_TRAY_HWND.store(hwnd as isize, Ordering::Release);
         register_all_hotkeys(hwnd, &core);
@@ -750,7 +791,10 @@ pub fn spawn_tray_and_hotkeys(core: Arc<AppCore>) -> JoinHandle<()> {
         }
         HOOK_TRAY_HWND.store(0, Ordering::Release);
         unregister_all_hotkeys(hwnd);
-        remove_tray_icon(hwnd);
+        if st.tray_shown {
+            remove_tray_icon(hwnd);
+            st.tray_shown = false;
+        }
         core.tray_hwnd.store(0, Ordering::Relaxed);
     })
 }
@@ -859,21 +903,44 @@ unsafe extern "system" fn tray_wndproc(
             unregister_all_hotkeys(hwnd);
             0
         }
+        WM_SYNC_TRAY => {
+            let hide = should_hide_tray();
+            if hide && st.tray_shown {
+                remove_tray_icon(hwnd);
+                st.tray_shown = false;
+            } else if !hide && !st.tray_shown {
+                let (_, status) = st.core.replay_status();
+                let icon = if status.running { st.icon_on } else { st.icon_off };
+                let l = st.core.lang();
+                let tip = if status.running {
+                    l.pick("monocap — откат ВКЛ", "monocap — replay ON")
+                } else {
+                    l.pick("monocap — откат ВЫКЛ", "monocap — replay OFF")
+                };
+                add_tray_icon(hwnd, icon, tip);
+                st.tray_shown = true;
+            }
+            0
+        }
         WM_UPDATE_ICON => {
-            let (_, status) = st.core.replay_status();
-            let icon = if status.running { st.icon_on } else { st.icon_off };
-            let l = st.core.lang();
-            let tip = if status.running {
-                l.pick("monocap — откат ВКЛ", "monocap — replay ON")
-            } else {
-                l.pick("monocap — откат ВЫКЛ", "monocap — replay OFF")
-            };
-            update_tray_icon(hwnd, icon, tip);
+            if st.tray_shown {
+                let (_, status) = st.core.replay_status();
+                let icon = if status.running { st.icon_on } else { st.icon_off };
+                let l = st.core.lang();
+                let tip = if status.running {
+                    l.pick("monocap — откат ВКЛ", "monocap — replay ON")
+                } else {
+                    l.pick("monocap — откат ВЫКЛ", "monocap — replay OFF")
+                };
+                update_tray_icon(hwnd, icon, tip);
+            }
             0
         }
         WM_TOAST => {
             let boxed = Box::from_raw(wparam as *mut ToastMsg);
-            show_toast(hwnd, &boxed.title, &boxed.body);
+            if st.tray_shown {
+                show_toast(hwnd, &boxed.title, &boxed.body);
+            }
             0
         }
         WM_CLOSE => {

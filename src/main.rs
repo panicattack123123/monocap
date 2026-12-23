@@ -12,7 +12,6 @@ mod screenshot;
 mod toast;
 mod tray;
 mod ui;
-mod updater;
 
 use std::sync::Arc;
 
@@ -28,6 +27,8 @@ use tray::{build_app_icon_rgba, AppCore};
 use ui::MonocapApp;
 
 fn main() -> eframe::Result<()> {
+    mono_core::updater::cleanup_old_update_files();
+
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }

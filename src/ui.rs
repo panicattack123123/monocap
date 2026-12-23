@@ -13,8 +13,10 @@ use mono_core::theme::{
     clear_color, configure_fonts_and_style, handle_frameless_resize, BAR_EMPTY, BG_CANVAS,
     BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use mono_core::updater::open_url;
-use mono_core::widgets::{mini_tag, mono_card, toast_overlay, update_badge_button};
+use mono_core::updater::UpdaterHandle;
+use mono_core::widgets::{
+    mini_tag, mono_card, toast_overlay, update_badge_interactive, update_modal_overlay,
+};
 use mono_core::win::{
     apply_dwm_style, get_foreground_hwnd, hide_hwnd, is_autostart_enabled, is_window_visible,
     park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_autostart,
@@ -32,7 +34,6 @@ use crate::display::{pick_folder_dialog, probe_hardware, DisplayTarget};
 use crate::i18n::Lang;
 use crate::screenshot::copy_png_file_to_clipboard;
 use crate::tray::{open_path, spawn_tray_and_hotkeys, AppCore, ShotMode, UiEvent};
-use crate::updater::UpdaterHandle;
 
 const AUTOSTART_NAME: &str = "monocap";
 
@@ -161,7 +162,7 @@ impl MonocapApp {
                 },
             )
         } else {
-            UpdaterHandle::disabled()
+            UpdaterHandle::disabled("panicattack123123/monocap", DISPLAY_VERSION)
         };
 
         Self {
@@ -422,16 +423,7 @@ impl MonocapApp {
                         }
                     }
 
-                    if let Some(mut info) = self.updater.snapshot().info {
-                        info.is_newer = is_release_newer(&info.latest_tag, DISPLAY_VERSION);
-                        update_badge_button(
-                            ui,
-                            &info,
-                            &self.draft.skipped_update_tag,
-                            l.pick("Доступна новая версия на GitHub", "New version available on GitHub"),
-                            24.0,
-                        );
-                    }
+                    update_badge_interactive(ui, &self.updater, l == Lang::Ru, 24.0);
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
@@ -1385,8 +1377,8 @@ impl MonocapApp {
                                         self.draft.skipped_update_tag = info.latest_tag.clone();
                                         changed = true;
                                     }
-                                    if choice_pill(ui, l.pick("Скачать", "Download"), true) {
-                                        open_url(&info.release_url);
+                                    if choice_pill(ui, l.pick("Обновить", "Update"), true) {
+                                        self.updater.open_modal();
                                     }
                                 }
                             }
@@ -1519,6 +1511,16 @@ impl eframe::App for MonocapApp {
             } else {
                 self.toast = None;
             }
+        }
+
+        let mut restart_for_update = false;
+        let is_ru = self.core.lang() == Lang::Ru;
+        update_modal_overlay(ctx, &self.updater, "monocap", is_ru, || {
+            restart_for_update = true;
+        });
+        if restart_for_update {
+            self.quit_app(ctx);
+            return;
         }
 
         if self.repaint_burst > 0 {

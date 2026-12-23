@@ -96,7 +96,7 @@ pub fn vk_name(vk: u32) -> String {
     }
 }
 
-pub const DISPLAY_VERSION: &str = "0.4.0c";
+pub const DISPLAY_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn parse_tag_version(s: &str) -> (u32, u32, u32, String) {
     let clean = s.trim().trim_start_matches(['v', 'V']);
@@ -349,11 +349,11 @@ mod tests {
 
     #[test]
     fn release_version_suffix_comparison() {
-        assert!(!is_release_newer("v0.4.0", DISPLAY_VERSION));
-        assert!(!is_release_newer("v0.4.0a", DISPLAY_VERSION));
-        assert!(!is_release_newer("v0.4.0b", DISPLAY_VERSION));
-        assert!(!is_release_newer("v0.4.0c", DISPLAY_VERSION));
-        assert!(is_release_newer("v0.4.0d", DISPLAY_VERSION));
-        assert!(is_release_newer("v0.4.1", DISPLAY_VERSION));
+        assert!(!is_release_newer("v0.4.0", "0.4.0c"));
+        assert!(!is_release_newer("v0.4.0a", "0.4.0c"));
+        assert!(!is_release_newer("v0.4.0b", "0.4.0c"));
+        assert!(!is_release_newer("v0.4.0c", "0.4.0c"));
+        assert!(is_release_newer("v0.4.0d", "0.4.0c"));
+        assert!(is_release_newer("v0.4.1", "0.4.0c"));
     }
 }

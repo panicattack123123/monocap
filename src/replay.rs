@@ -196,14 +196,26 @@ pub fn download_ffmpeg(on_stage: impl Fn(&str)) -> Result<PathBuf, String> {
         }
 
         let tmp_dest = dest.with_extension("exe.tmp");
+        let bak_dest = dest.with_extension("exe.bak");
         fs::copy(&found, &tmp_dest).map_err(|e| format!("Копирование ffmpeg: {e}"))?;
-        if dest.exists() {
-            let _ = fs::remove_file(&dest);
+        let had_existing = dest.exists();
+        if had_existing {
+            let _ = fs::remove_file(&bak_dest);
+            if let Err(e) = fs::rename(&dest, &bak_dest) {
+                let _ = fs::remove_file(&tmp_dest);
+                return Err(format!("Резервирование ffmpeg: {e}"));
+            }
         }
-        fs::rename(&tmp_dest, &dest).map_err(|e| {
+        if let Err(e) = fs::rename(&tmp_dest, &dest) {
             let _ = fs::remove_file(&tmp_dest);
-            format!("Установка ffmpeg: {e}")
-        })?;
+            if had_existing {
+                let _ = fs::rename(&bak_dest, &dest);
+            }
+            return Err(format!("Установка ffmpeg: {e}"));
+        }
+        if had_existing {
+            let _ = fs::remove_file(&bak_dest);
+        }
         Ok(dest)
     })();
 

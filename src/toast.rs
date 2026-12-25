@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::annotate::{draw_ellipse_aa, draw_filled_circle_aa};
+use crate::annotate::draw_filled_circle_aa;
 
 const TOAST_W: i32 = 224;
 const TOAST_H: i32 = 38;
@@ -118,12 +118,15 @@ unsafe fn render_osd_frame(st: &mut OsdState, label: &str) {
     let bgra = std::slice::from_raw_parts_mut(st.bits, len);
     let text_buf = std::slice::from_raw_parts_mut(st.text_bits, len);
 
-    // 1. Render per-pixel premultiplied rounded-rect SDF (#0A0A0A fill, #262626 1px border, transparent outside)
+    // 1. Render per-pixel premultiplied rounded-rect SDF matching Neutral Studio Dark / Light
+    let th = mono_core::theme::ThemeConfig::load().tokens();
+    let (bg_r, bg_g, bg_b) = (th.surface.r() as f32, th.surface.g() as f32, th.surface.b() as f32);
+    let (bd_r, bd_g, bd_b) = (th.border.r() as f32, th.border.g() as f32, th.border.b() as f32);
     let w = TOAST_W as f32;
     let h = TOAST_H as f32;
     let hw = w * 0.5 - 0.5;
     let hh = h * 0.5 - 0.5;
-    let r = 9.0_f32;
+    let r = th.radius_card;
     let cx = w * 0.5;
     let cy = h * 0.5;
 
@@ -147,22 +150,22 @@ unsafe fn render_osd_frame(st: &mut OsdState, label: &str) {
                 continue;
             }
             let border_cov = (1.0 - (sdf + 0.35).abs()).clamp(0.0, 1.0);
-            let rgb = 10.0 * (1.0 - border_cov) + 38.0 * border_cov;
+            let cr = bg_r * (1.0 - border_cov) + bd_r * border_cov;
+            let cg = bg_g * (1.0 - border_cov) + bd_g * border_cov;
+            let cb = bg_b * (1.0 - border_cov) + bd_b * border_cov;
             let a = (shape_cov * 255.0).round() as u8;
-            let v = (rgb * shape_cov).round() as u8;
-            bgra[idx] = v;
-            bgra[idx + 1] = v;
-            bgra[idx + 2] = v;
+            bgra[idx] = (cb * shape_cov).round() as u8;
+            bgra[idx + 1] = (cg * shape_cov).round() as u8;
+            bgra[idx + 2] = (cr * shape_cov).round() as u8;
             bgra[idx + 3] = a;
         }
     }
 
-    // 2. Anti-aliased monocap ring + center dot logo
+    // 2. Semantic `ok` status indicator dot
     let uw = TOAST_W as u32;
     let uh = TOAST_H as u32;
-    let fg = [240, 240, 240];
-    draw_ellipse_aa(bgra, uw, uh, 15.5, 11.5, 30.5, 26.5, fg, 2.0);
-    draw_filled_circle_aa(bgra, uw, uh, 23.0, 19.0, 3.0, fg);
+    let ok_rgb = [th.ok.r(), th.ok.g(), th.ok.b()];
+    draw_filled_circle_aa(bgra, uw, uh, 22.0, 19.0, 4.5, ok_rgb);
 
     // 3. Render text into scratch DIB and alpha-composite onto premultiplied bgra
     text_buf.fill(0);
@@ -170,19 +173,19 @@ unsafe fn render_osd_frame(st: &mut OsdState, label: &str) {
     let old_font = SelectObject(st.text_dc, st.font);
     SetBkMode(st.text_dc, TRANSPARENT as i32);
     SetTextColor(st.text_dc, 0x00FF_FFFF as COLORREF);
-    TextOutW(st.text_dc, 40, 10, wide.as_ptr(), wide.len() as i32);
+    TextOutW(st.text_dc, 38, 10, wide.as_ptr(), wide.len() as i32);
     SelectObject(st.text_dc, old_font);
     GdiFlush();
 
+    let (fg_b, fg_g, fg_r) = (th.text.b() as f32, th.text.g() as f32, th.text.r() as f32);
     for i in (0..len).step_by(4) {
         let cov = text_buf[i + 1];
         if cov > 0 {
             let ta = cov as f32 / 255.0;
             let inv = 1.0 - ta;
-            let fg_v = 240.0 * ta;
-            bgra[i] = (bgra[i] as f32 * inv + fg_v + 0.5).min(255.0) as u8;
-            bgra[i + 1] = (bgra[i + 1] as f32 * inv + fg_v + 0.5).min(255.0) as u8;
-            bgra[i + 2] = (bgra[i + 2] as f32 * inv + fg_v + 0.5).min(255.0) as u8;
+            bgra[i] = (bgra[i] as f32 * inv + fg_b * ta + 0.5).min(255.0) as u8;
+            bgra[i + 1] = (bgra[i + 1] as f32 * inv + fg_g * ta + 0.5).min(255.0) as u8;
+            bgra[i + 2] = (bgra[i + 2] as f32 * inv + fg_r * ta + 0.5).min(255.0) as u8;
             bgra[i + 3] = 255;
         }
     }

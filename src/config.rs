@@ -98,6 +98,7 @@ pub fn vk_name(vk: u32) -> String {
 
 pub const DISPLAY_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[cfg(test)]
 fn parse_tag_version(s: &str) -> (u32, u32, u32, String) {
     let clean = s.trim().trim_start_matches(['v', 'V']);
     let main = clean.split('-').next().unwrap_or(clean);
@@ -114,6 +115,7 @@ fn parse_tag_version(s: &str) -> (u32, u32, u32, String) {
     (major, minor, patch, suffix)
 }
 
+#[cfg(test)]
 pub fn is_release_newer(latest_tag: &str, current: &str) -> bool {
     parse_tag_version(latest_tag) > parse_tag_version(current)
 }
@@ -227,23 +229,17 @@ impl AppConfig {
         let Ok(raw) = fs::read_to_string(&path) else {
             return Self::default();
         };
-        let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let mut cfg: Self =
+            serde_json::from_str(raw.trim_start_matches('\u{feff}')).unwrap_or_default();
         cfg.sanitize();
         cfg
     }
 
     pub fn save(&self) -> Result<(), String> {
         let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
-        }
         let json = serde_json::to_string_pretty(self).map_err(|e| format!("serialize: {e}"))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json).map_err(|e| format!("write config: {e}"))?;
-        fs::rename(&tmp, &path).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("rename config: {e}")
-        })
+        mono_core::win::atomic_write(&path, json.as_bytes())
+            .map_err(|e| format!("write config: {e}"))
     }
 
     pub fn sanitize(&mut self) {

@@ -14,13 +14,13 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName",      "mono suite"
-            VALUE "FileDescription",  "monocap - Instant Replay Buffer & Screenshots"
-            VALUE "FileVersion",      "0.4.0"
+            VALUE "FileDescription",  "mono.cap - Instant Replay Buffer & Screenshots"
+            VALUE "FileVersion",      "0.4.2"
             VALUE "InternalName",     "monocap"
             VALUE "LegalCopyright",   "MIT License"
             VALUE "OriginalFilename", "monocap.exe"
-            VALUE "ProductName",      "monocap"
-            VALUE "ProductVersion",   "0.4.0"
+            VALUE "ProductName",      "mono.cap"
+            VALUE "ProductVersion",   "0.4.2"
         END
     END
     BLOCK "VarFileInfo"

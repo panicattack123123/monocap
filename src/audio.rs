@@ -132,10 +132,11 @@ pub fn play_save_chime(volume: f32) {
             return;
         }
 
-        // Stop any active async playback before mutating the shared static buffer.
-        PlaySoundW(null(), null_mut(), 0);
+        // Acquire the buffer lock BEFORE stopping async playback so two concurrent chimes
+        // can never mutate `buf` while `PlaySoundW(SND_MEMORY | SND_ASYNC)` is still reading it.
         let lock = SCALED_WAV.get_or_init(|| std::sync::Mutex::new(Vec::new()));
         if let Ok(mut buf) = lock.lock() {
+            PlaySoundW(null(), null_mut(), 0);
             buf.clear();
             buf.extend_from_slice(base);
             scale_pcm16_wav_in_place(&mut buf, vol);
@@ -724,7 +725,10 @@ fn decode_to_stereo_f32(raw: &[u8], fmt: SampleFmt, out: &mut Vec<f32>) {
 
     let read_sample = |off: usize| -> f32 {
         match (fmt.is_float, fmt.bits) {
-            (true, 32) => f32::from_le_bytes(raw[off..off + 4].try_into().unwrap()),
+            (true, 32) => {
+                let v = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+                if v.is_finite() { v } else { 0.0 }
+            }
             (false, 16) => i16::from_le_bytes(raw[off..off + 2].try_into().unwrap()) as f32 / 32768.0,
             (false, 24) => {
                 let b0 = raw[off] as i32;
@@ -822,6 +826,23 @@ mod tests {
         let mut out = Vec::new();
         decode_to_stereo_f32(&raw, fmt, &mut out);
         assert_eq!(out, vec![0.5, 0.5, -0.5, -0.5]);
+    }
+
+    #[test]
+    fn decode_f32_sanitizes_nan_and_inf() {
+        let mut raw = Vec::new();
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25f32] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let fmt = SampleFmt {
+            rate: 48_000,
+            channels: 2,
+            bits: 32,
+            is_float: true,
+        };
+        let mut out = Vec::new();
+        decode_to_stereo_f32(&raw, fmt, &mut out);
+        assert_eq!(out, vec![0.0, 0.0, 0.0, 0.25]);
     }
 
     #[test]

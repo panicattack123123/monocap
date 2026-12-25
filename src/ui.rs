@@ -1,4 +1,4 @@
-//! Compact Monochrome Glass UI (`mono-core`) with quick actions and persistent settings.
+//! Compact Neutral Studio UI (`mono-core`) with quick actions and persistent settings.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -9,18 +9,16 @@ use eframe::egui::{
     self, Align, Color32, FontFamily, FontId, Frame, Layout, Margin, RichText, Rounding, Sense,
     Stroke, Vec2, ViewportCommand,
 };
-use mono_core::theme::{
-    clear_color, configure_fonts_and_style, handle_frameless_resize, BAR_EMPTY, BG_CANVAS,
-    BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-};
+use mono_core::theme::{active_tokens, font_mono_medium, handle_frameless_resize, ThemeSync};
 use mono_core::updater::UpdaterHandle;
 use mono_core::widgets::{
     mini_tag, mono_card, toast_overlay, update_badge_interactive, update_modal_overlay,
+    update_settings_row,
 };
 use mono_core::win::{
-    apply_dwm_style, get_foreground_hwnd, hide_hwnd, is_autostart_enabled, is_window_visible,
-    park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_autostart,
-    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, SingleInstanceGuard,
+    apply_dwm_style_for_theme, get_foreground_hwnd, hide_hwnd, is_autostart_enabled,
+    is_window_visible, park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_autostart,
+    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, wake_hidden_hwnd, SingleInstanceGuard,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -29,7 +27,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use crate::audio::{list_audio_devices, AudioDeviceItem, CaptureKind};
-use crate::config::{is_release_newer, AppConfig, HotkeySpec, DISPLAY_VERSION};
+use crate::config::{AppConfig, HotkeySpec, DISPLAY_VERSION};
 use crate::display::{pick_folder_dialog, probe_hardware, DisplayTarget};
 use crate::i18n::Lang;
 use crate::screenshot::copy_png_file_to_clipboard;
@@ -54,7 +52,9 @@ enum RebindTarget {
 pub struct MonocapApp {
     core: Arc<AppCore>,
     _guard: Option<Arc<SingleInstanceGuard>>,
+    _shutdown_listener: Option<mono_core::win::GracefulShutdownListener>,
     updater: UpdaterHandle,
+    theme: ThemeSync,
     hwnd: isize,
     tab: Tab,
     draft: AppConfig,
@@ -86,11 +86,7 @@ impl MonocapApp {
         start_minimized: bool,
         screenshot_path: Option<String>,
     ) -> Self {
-        configure_fonts_and_style(
-            &cc.egui_ctx,
-            include_bytes!("../assets/fonts/Inter-Regular.ttf"),
-            include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
-        );
+        let theme = ThemeSync::load_and_apply(&cc.egui_ctx);
 
         let hwnd = cc
             .window_handle()
@@ -107,7 +103,7 @@ impl MonocapApp {
             park_hwnd_offscreen(hwnd);
         } else {
             position_hwnd_on_cursor_monitor(hwnd);
-            apply_dwm_style(hwnd);
+            apply_dwm_style_for_theme(hwnd, theme.tokens.is_dark, theme.tokens.border_colorref());
         }
 
         if screenshot_path.is_none() {
@@ -165,10 +161,19 @@ impl MonocapApp {
             UpdaterHandle::disabled("panicattack123123/monocap", DISPLAY_VERSION)
         };
 
+        let _shutdown_listener = mono_core::win::GracefulShutdownListener::spawn({
+            let c_quit = core.clone();
+            move || {
+                c_quit.push_ui(UiEvent::Quit);
+            }
+        });
+
         Self {
             core,
             _guard: guard,
+            _shutdown_listener,
             updater,
+            theme,
             hwnd,
             tab: Tab::Overview,
             draft,
@@ -198,13 +203,19 @@ impl MonocapApp {
     fn set_visible(&mut self, ctx: &egui::Context, show: bool) {
         self.core.visible.store(show, Ordering::Relaxed);
         if show {
+            self.theme.sync_now(ctx, self.hwnd);
             if !self.was_visible {
                 self.was_visible = true;
                 self.pending_reveal = true;
+                wake_hidden_hwnd(self.hwnd);
                 ctx.request_repaint();
             } else {
                 show_hwnd_on_cursor_monitor(self.hwnd, false);
-                apply_dwm_style(self.hwnd);
+                apply_dwm_style_for_theme(
+                    self.hwnd,
+                    self.theme.tokens.is_dark,
+                    self.theme.tokens.border_colorref(),
+                );
                 self.repaint_burst = 2;
                 ctx.request_repaint();
             }
@@ -361,14 +372,15 @@ impl MonocapApp {
 
     fn render_top_bar(&mut self, ctx: &egui::Context, running: bool, secs: usize) {
         let l = self.draft.lang;
-        let dot_col = if running { TEXT_PRIMARY } else { TEXT_MUTED };
+        let th = self.theme.tokens;
+        let dot_col = if running { th.ok } else { th.muted };
 
         egui::TopBottomPanel::top("monocap_top")
             .frame(
                 Frame::none()
-                    .fill(BG_CANVAS)
+                    .fill(th.bg)
                     .inner_margin(Margin::symmetric(16.0, 10.0))
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                    .stroke(Stroke::new(1.0_f32, th.border)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -377,13 +389,12 @@ impl MonocapApp {
                             let (rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                             ui.painter()
-                                .circle_filled(rect.center(), 4.0, dot_col);
+                                .circle_filled(rect.center(), 3.5, dot_col);
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new("monocap")
-                                    .font(FontId::new(15.0, FontFamily::Monospace))
-                                    .color(TEXT_PRIMARY)
-                                    .strong(),
+                                RichText::new("mono.cap")
+                                    .font(font_mono_medium(15.0))
+                                    .color(th.text),
                             );
                         })
                         .response
@@ -404,14 +415,14 @@ impl MonocapApp {
                             egui::Button::new(
                                 RichText::new(pill)
                                     .font(FontId::new(10.5, FontFamily::Monospace))
-                                    .color(if running { TEXT_PRIMARY } else { TEXT_MUTED }),
+                                    .color(if running { th.text } else { th.muted }),
                             )
-                            .fill(BG_SURFACE)
+                            .fill(th.surface)
                             .stroke(Stroke::new(
                                 1.0_f32,
-                                if running { BORDER_STRONG } else { BORDER_SUBTLE },
+                                if running { th.border_strong } else { th.border },
                             ))
-                            .rounding(Rounding::same(6.0))
+                            .rounding(Rounding::same(th.radius_control))
                             .min_size(Vec2::new(0.0, 24.0)),
                         )
                         .on_hover_text(l.pick("Вкл / выкл буфер отката", "Toggle replay buffer"))
@@ -431,7 +442,7 @@ impl MonocapApp {
                                 egui::Button::new(
                                     RichText::new("×")
                                         .font(FontId::new(15.0, FontFamily::Monospace))
-                                        .color(TEXT_SECONDARY),
+                                        .color(th.muted),
                                 )
                                 .fill(Color32::TRANSPARENT)
                                 .stroke(Stroke::NONE)
@@ -455,14 +466,14 @@ impl MonocapApp {
                                     egui::Button::new(
                                         RichText::new(label)
                                             .font(FontId::new(12.0, FontFamily::Proportional))
-                                            .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                                            .color(if active { th.text } else { th.muted }),
                                     )
-                                    .fill(if active { BG_SURFACE } else { Color32::TRANSPARENT })
+                                    .fill(if active { th.surface } else { Color32::TRANSPARENT })
                                     .stroke(Stroke::new(
                                         1.0_f32,
-                                        if active { BORDER_STRONG } else { Color32::TRANSPARENT },
+                                        if active { th.border_strong } else { Color32::TRANSPARENT },
                                     ))
-                                    .rounding(Rounding::same(6.0))
+                                    .rounding(Rounding::same(th.radius_control))
                                     .min_size(Vec2::new(0.0, 24.0)),
                                 )
                                 .clicked()
@@ -483,6 +494,7 @@ impl MonocapApp {
 
     fn render_overview(&mut self, ui: &mut egui::Ui) {
         let l = self.draft.lang;
+        let th = self.theme.tokens;
         let (has_ff, st) = self.core.replay_status();
         let cfg = self.core.config.lock().map(|c| c.clone()).unwrap_or_default();
 
@@ -492,7 +504,7 @@ impl MonocapApp {
                 ui.label(
                     RichText::new(l.pick("ОТКАТЫ", "INSTANT REPLAY"))
                         .font(FontId::new(10.5, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
+                        .color(th.muted),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let tracks = if cfg.record_mic {
@@ -506,7 +518,7 @@ impl MonocapApp {
                             st.encoder_label, cfg.cqp, cfg.fps, tracks
                         ))
                         .font(FontId::new(10.5, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
+                        .color(th.muted),
                     );
                 });
             });
@@ -562,7 +574,7 @@ impl MonocapApp {
             ui.label(
                 RichText::new(status_text)
                     .font(FontId::new(13.5, FontFamily::Proportional))
-                    .color(TEXT_PRIMARY),
+                    .color(th.text),
             );
 
             if let Some(ref err) = st.last_error {
@@ -571,7 +583,7 @@ impl MonocapApp {
                     ui.label(
                         RichText::new(err)
                             .font(FontId::new(10.5, FontFamily::Monospace))
-                            .color(TEXT_MUTED),
+                            .color(th.danger),
                     );
                 }
             }
@@ -585,12 +597,13 @@ impl MonocapApp {
             let (bar_rect, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
             ui.painter()
-                .rect_filled(bar_rect, Rounding::same(2.0), BAR_EMPTY);
+                .rect_filled(bar_rect, Rounding::same(2.0), th.elevated);
             if frac > 0.0 {
                 let mut fill = bar_rect;
                 fill.set_width(bar_rect.width() * frac);
+                let fill_col = if st.privacy_paused { th.warn } else { th.ok };
                 ui.painter()
-                    .rect_filled(fill, Rounding::same(2.0), TEXT_PRIMARY);
+                    .rect_filled(fill, Rounding::same(2.0), fill_col);
             }
 
             ui.add_space(10.0);
@@ -599,16 +612,16 @@ impl MonocapApp {
                     let busy = dl_stage.is_some();
                     let dl_btn = egui::Button::new(
                         RichText::new(if busy {
-                            "Загрузка…"
+                            l.pick("Загрузка…", "Downloading…")
                         } else {
-                            "Скачать ffmpeg (~121 МБ)"
+                            l.pick("Скачать ffmpeg (~121 МБ)", "Download ffmpeg (~121 MB)")
                         })
                         .font(FontId::new(12.0, FontFamily::Proportional))
-                        .color(if busy { TEXT_MUTED } else { BG_CANVAS }),
+                        .color(if busy { th.muted } else { th.accent_fg }),
                     )
-                    .fill(if busy { BG_SURFACE } else { TEXT_PRIMARY })
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .rounding(Rounding::same(7.0))
+                    .fill(if busy { th.surface } else { th.accent })
+                    .stroke(Stroke::new(1.0_f32, if busy { th.border } else { th.accent }))
+                    .rounding(Rounding::same(th.radius_control))
                     .min_size(Vec2::new(0.0, 30.0));
                     if ui.add_enabled(!busy, dl_btn).clicked() {
                         self.core.download_ffmpeg_async();
@@ -621,12 +634,15 @@ impl MonocapApp {
                             l.pick("Сохранить откат", "Save Replay"),
                             cfg.hk_replay.label()
                         ))
-                            .font(FontId::new(12.0, FontFamily::Proportional))
-                            .color(if save_enabled { BG_CANVAS } else { TEXT_MUTED }),
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .color(if save_enabled { th.accent_fg } else { th.muted }),
                     )
-                    .fill(if save_enabled { TEXT_PRIMARY } else { BG_SURFACE })
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .rounding(Rounding::same(7.0))
+                    .fill(if save_enabled { th.accent } else { th.surface })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if save_enabled { th.accent } else { th.border },
+                    ))
+                    .rounding(Rounding::same(th.radius_control))
                     .min_size(Vec2::new(0.0, 30.0));
                     if ui.add_enabled(save_enabled, save_btn).clicked() {
                         self.core.trigger_save_replay();
@@ -634,6 +650,7 @@ impl MonocapApp {
 
                     if ui
                         .add(secondary_btn(
+                            ui.ctx(),
                             if st.running {
                                 l.pick("Стоп", "Stop")
                             } else {
@@ -650,7 +667,7 @@ impl MonocapApp {
                     }
                 }
 
-                if ui.add(secondary_btn(l.pick("Папка", "Folder"), 30.0)).clicked() {
+                if ui.add(secondary_btn(ui.ctx(), l.pick("Папка", "Folder"), 30.0)).clicked() {
                     open_path(&cfg.clips_path());
                 }
             });
@@ -664,10 +681,10 @@ impl MonocapApp {
                 ui.label(
                     RichText::new(l.pick("СКРИНШОТЫ", "SCREENSHOTS"))
                         .font(FontId::new(10.5, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
+                        .color(th.muted),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(secondary_btn(l.pick("Папка", "Folder"), 22.0)).clicked() {
+                    if ui.add(secondary_btn(ui.ctx(), l.pick("Папка", "Folder"), 22.0)).clicked() {
                         open_path(&cfg.screenshots_path());
                     }
                     ui.add_space(6.0);
@@ -678,7 +695,7 @@ impl MonocapApp {
                             l.pick("Только буфер", "Clipboard only")
                         })
                         .font(FontId::new(10.5, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
+                        .color(th.muted),
                     );
                 });
             });
@@ -703,29 +720,29 @@ impl MonocapApp {
                                     Sense::click(),
                                 );
                                 let fill = if resp.hovered() {
-                                    mono_core::theme::BG_HOVER
+                                    th.elevated
                                 } else {
-                                    BG_SURFACE
+                                    th.surface
                                 };
                                 let stroke = if resp.hovered() {
-                                    BORDER_STRONG
+                                    th.border_strong
                                 } else {
-                                    BORDER_SUBTLE
+                                    th.border
                                 };
-                                ui.painter().rect(rect, Rounding::same(8.0), fill, Stroke::new(1.0_f32, stroke));
+                                ui.painter().rect(rect, Rounding::same(th.radius_card), fill, Stroke::new(1.0_f32, stroke));
                                 ui.painter().text(
                                     egui::pos2(rect.center().x, rect.top() + 17.0),
                                     egui::Align2::CENTER_CENTER,
                                     title,
                                     FontId::new(12.5, FontFamily::Proportional),
-                                    TEXT_PRIMARY,
+                                    th.text,
                                 );
                                 ui.painter().text(
                                     egui::pos2(rect.center().x, rect.top() + 35.0),
                                     egui::Align2::CENTER_CENTER,
                                     hk,
                                     FontId::new(10.0, FontFamily::Monospace),
-                                    TEXT_MUTED,
+                                    th.muted,
                                 );
                                 resp
                             },
@@ -745,7 +762,7 @@ impl MonocapApp {
             ui.label(
                 RichText::new(l.pick("ПОСЛЕДНИЕ ЗА СЕССИЮ", "RECENT THIS SESSION"))
                     .font(FontId::new(10.5, FontFamily::Monospace))
-                    .color(TEXT_MUTED),
+                    .color(th.muted),
             );
             ui.add_space(6.0);
 
@@ -763,7 +780,7 @@ impl MonocapApp {
                         "Nothing yet — press a hotkey or button above",
                     ))
                     .font(FontId::new(12.0, FontFamily::Proportional))
-                    .color(TEXT_MUTED),
+                    .color(th.muted),
                 );
             } else {
                 for item in items.iter().take(5) {
@@ -774,7 +791,7 @@ impl MonocapApp {
                                 egui::Label::new(
                                     RichText::new(&item.label)
                                         .font(FontId::new(12.0, FontFamily::Proportional))
-                                        .color(TEXT_PRIMARY),
+                                        .color(th.text),
                                 )
                                 .truncate()
                                 .sense(Sense::click()),
@@ -786,7 +803,7 @@ impl MonocapApp {
                             ui.painter().hline(
                                 r.left()..=r.right(),
                                 r.bottom(),
-                                Stroke::new(1.0_f32, TEXT_SECONDARY),
+                                Stroke::new(1.0_f32, th.muted),
                             );
                         }
                         if label_resp.clicked() {
@@ -801,7 +818,7 @@ impl MonocapApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if !item.is_clip {
                                 if let Some(ref p) = item.path {
-                                    if ui.add(secondary_btn(l.pick("Копир.", "Copy"), 20.0)).clicked() {
+                                    if ui.add(secondary_btn(ui.ctx(), l.pick("Копир.", "Copy"), 20.0)).clicked() {
                                         match copy_png_file_to_clipboard(p) {
                                             Ok(()) => self.show_toast(l.pick("Скопировано в буфер", "Copied to clipboard")),
                                             Err(e) => self.show_toast(e),
@@ -813,7 +830,7 @@ impl MonocapApp {
                             ui.label(
                                 RichText::new(format!("{} · {}", item.detail, item.time))
                                     .font(FontId::new(10.5, FontFamily::Monospace))
-                                    .color(TEXT_MUTED),
+                                    .color(th.muted),
                             );
                         });
                     });
@@ -826,13 +843,14 @@ impl MonocapApp {
     fn render_settings(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let mut changed = false;
         let l = self.draft.lang;
+        let th = self.theme.tokens;
 
         // Replay settings
         mono_card(ui, |ui| {
             ui.label(
                 RichText::new(l.pick("ОТКАТЫ (NVENC HEVC)", "REPLAY (NVENC HEVC)"))
                     .font(FontId::new(10.5, FontFamily::Monospace))
-                    .color(TEXT_MUTED),
+                    .color(th.muted),
             );
             ui.add_space(8.0);
 
@@ -868,11 +886,11 @@ impl MonocapApp {
                 ui.label(
                     RichText::new(l.pick("Монитор для отката", "Capture display"))
                         .font(FontId::new(12.0, FontFamily::Proportional))
-                        .color(TEXT_SECONDARY),
+                        .color(th.muted),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
-                        .add(secondary_btn("↻", 22.0))
+                        .add(secondary_btn(ui.ctx(), "↻", 22.0))
                         .on_hover_text(l.pick("Обновить список мониторов", "Refresh displays"))
                         .clicked()
                     {
@@ -908,7 +926,7 @@ impl MonocapApp {
                         "Record microphone (3 tracks: All / Games / Mic)",
                     ))
                     .font(FontId::new(12.0, FontFamily::Proportional))
-                    .color(TEXT_PRIMARY),
+                    .color(th.text),
                 )
                 .changed()
             {
@@ -1000,7 +1018,7 @@ impl MonocapApp {
                         "Stretch 4:3 to 16:9 (Discord/Telegram; disables 0-copy)",
                     ))
                     .font(FontId::new(12.0, FontFamily::Proportional))
-                    .color(TEXT_PRIMARY),
+                    .color(th.text),
                 )
                 .changed()
             {
@@ -1012,7 +1030,7 @@ impl MonocapApp {
                 ui.label(
                     RichText::new(l.pick("Пауза вне игры (.exe):", "Pause outside game (.exe):"))
                         .font(FontId::new(12.0, FontFamily::Proportional))
-                        .color(TEXT_SECONDARY),
+                        .color(th.muted),
                 );
                 let te = ui.add(
                     egui::TextEdit::singleline(&mut self.draft.privacy_target_exe)
@@ -1030,7 +1048,7 @@ impl MonocapApp {
                 ui.label(
                     RichText::new(l.pick("Папка:", "Folder:"))
                         .font(FontId::new(12.0, FontFamily::Proportional))
-                        .color(TEXT_SECONDARY),
+                        .color(th.muted),
                 );
                 let te = ui.add(
                     egui::TextEdit::singleline(&mut self.draft.clips_dir)
@@ -1040,7 +1058,7 @@ impl MonocapApp {
                 if te.lost_focus() {
                     changed = true;
                 }
-                if ui.add(secondary_btn(l.pick("Обзор…", "Browse…"), 24.0)).clicked() {
+                if ui.add(secondary_btn(ui.ctx(), l.pick("Обзор…", "Browse…"), 24.0)).clicked() {
                     let core = self.core.clone();
                     thread::spawn(move || {
                         if let Some(path) = pick_folder_dialog() {
@@ -1048,7 +1066,7 @@ impl MonocapApp {
                         }
                     });
                 }
-                if ui.add(secondary_btn(l.pick("Открыть", "Open"), 24.0)).clicked() {
+                if ui.add(secondary_btn(ui.ctx(), l.pick("Открыть", "Open"), 24.0)).clicked() {
                     open_path(&self.draft.clips_path());
                 }
             });
@@ -1061,7 +1079,7 @@ impl MonocapApp {
             ui.label(
                 RichText::new(l.pick("СКРИНШОТЫ", "SCREENSHOTS"))
                     .font(FontId::new(10.5, FontFamily::Monospace))
-                    .color(TEXT_MUTED),
+                    .color(th.muted),
             );
             ui.add_space(6.0);
 
@@ -1073,7 +1091,7 @@ impl MonocapApp {
                         "Save PNG to disk (otherwise clipboard only)",
                     ))
                     .font(FontId::new(12.0, FontFamily::Proportional))
-                    .color(TEXT_PRIMARY),
+                    .color(th.text),
                 )
                 .changed()
             {
@@ -1085,7 +1103,7 @@ impl MonocapApp {
                 ui.label(
                     RichText::new(l.pick("Папка:", "Folder:"))
                         .font(FontId::new(12.0, FontFamily::Proportional))
-                        .color(TEXT_SECONDARY),
+                        .color(th.muted),
                 );
                 let te = ui.add(
                     egui::TextEdit::singleline(&mut self.draft.screenshots_dir)
@@ -1095,7 +1113,7 @@ impl MonocapApp {
                 if te.lost_focus() {
                     changed = true;
                 }
-                if ui.add(secondary_btn(l.pick("Обзор…", "Browse…"), 24.0)).clicked() {
+                if ui.add(secondary_btn(ui.ctx(), l.pick("Обзор…", "Browse…"), 24.0)).clicked() {
                     let core = self.core.clone();
                     thread::spawn(move || {
                         if let Some(path) = pick_folder_dialog() {
@@ -1106,7 +1124,7 @@ impl MonocapApp {
                         }
                     });
                 }
-                if ui.add(secondary_btn(l.pick("Открыть", "Open"), 24.0)).clicked() {
+                if ui.add(secondary_btn(ui.ctx(), l.pick("Открыть", "Open"), 24.0)).clicked() {
                     open_path(&self.draft.screenshots_path());
                 }
             });
@@ -1120,10 +1138,10 @@ impl MonocapApp {
                 ui.label(
                     RichText::new(l.pick("ХОТКЕИ И СИСТЕМА", "HOTKEYS & SYSTEM"))
                         .font(FontId::new(10.5, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
+                        .color(th.muted),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(secondary_btn(l.pick("Сбросить", "Reset"), 20.0)).clicked() {
+                    if ui.add(secondary_btn(ui.ctx(), l.pick("Сбросить", "Reset"), 20.0)).clicked() {
                         self.draft.reset_hotkeys();
                         self.cancel_rebind();
                         changed = true;
@@ -1148,7 +1166,7 @@ impl MonocapApp {
                 setting_row(ui, name, |ui| {
                     if spec.is_enabled() && !waiting {
                         if ui
-                            .add(secondary_btn("×", 24.0))
+                            .add(secondary_btn(ui.ctx(), "×", 24.0))
                             .on_hover_text(l.pick("Отключить хоткей", "Disable hotkey"))
                             .clicked()
                         {
@@ -1207,7 +1225,7 @@ impl MonocapApp {
                         busy.join(", ")
                     ))
                     .font(FontId::new(10.5, FontFamily::Monospace))
-                    .color(TEXT_SECONDARY),
+                    .color(th.warn),
                 );
                 if busy.iter().any(|b| b.eq_ignore_ascii_case("Win+Shift+S")) {
                     ui.label(
@@ -1216,7 +1234,7 @@ impl MonocapApp {
                             "Tip: Win+Shift+S is reserved by Windows Snipping Tool — click above to rebind",
                         ))
                         .font(FontId::new(10.5, FontFamily::Proportional))
-                        .color(TEXT_MUTED),
+                        .color(th.muted),
                     );
                 }
             }
@@ -1240,7 +1258,7 @@ impl MonocapApp {
                         "Play soft chime when replay is saved",
                     ))
                     .font(FontId::new(12.0, FontFamily::Proportional))
-                    .color(TEXT_PRIMARY),
+                    .color(th.text),
                 )
                 .changed()
             {
@@ -1269,7 +1287,7 @@ impl MonocapApp {
                         "Start with Windows (minimized to tray)",
                     ))
                     .font(FontId::new(12.0, FontFamily::Proportional))
-                    .color(TEXT_PRIMARY),
+                    .color(th.text),
                 )
                 .changed()
             {
@@ -1291,7 +1309,7 @@ impl MonocapApp {
                     &mut self.draft.notifications,
                     RichText::new(l.pick("Тихие уведомления в трее", "Silent tray notifications"))
                         .font(FontId::new(12.0, FontFamily::Proportional))
-                        .color(TEXT_PRIMARY),
+                        .color(th.text),
                 )
                 .changed()
             {
@@ -1306,96 +1324,40 @@ impl MonocapApp {
                         "Check for updates (GitHub Releases)",
                     ))
                     .font(FontId::new(12.0, FontFamily::Proportional))
-                    .color(TEXT_PRIMARY),
+                    .color(th.text),
                 )
                 .changed()
             {
                 changed = true;
             }
 
-            let upd = self.updater.snapshot();
-            ui.add_space(4.0);
-            Frame::none()
-                .fill(BG_SURFACE)
-                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                .rounding(Rounding::same(8.0))
-                .inner_margin(Margin::symmetric(10.0, 7.0))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let newer = upd
-                            .info
-                            .as_ref()
-                            .is_some_and(|info| is_release_newer(&info.latest_tag, DISPLAY_VERSION));
-                        let status_line = if upd.checking {
-                            format!(
-                                "v{} · {}",
-                                DISPLAY_VERSION,
-                                l.pick("Проверка…", "Checking…")
-                            )
-                        } else if let Some(ref info) = upd.info {
-                            if newer {
-                                format!(
-                                    "v{} → {} {}",
-                                    DISPLAY_VERSION,
-                                    l.pick("Доступна", "Available"),
-                                    info.latest_tag
-                                )
-                            } else {
-                                format!(
-                                    "v{} · {}",
-                                    DISPLAY_VERSION,
-                                    l.pick("Актуальная версия", "Up to date")
-                                )
-                            }
-                        } else if let Some(ref err) = upd.last_error {
-                            let short: String = err.chars().take(28).collect();
-                            format!("v{} · {short}", DISPLAY_VERSION)
-                        } else {
-                            format!("v{}", DISPLAY_VERSION)
-                        };
-                        ui.label(
-                            RichText::new(status_line)
-                                .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(TEXT_SECONDARY),
-                        );
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    !upd.checking,
-                                    secondary_btn(l.pick("Проверить", "Check"), 22.0),
-                                )
-                                .clicked()
-                            {
-                                self.updater.check_now();
-                            }
-                            if let Some(ref info) = upd.info {
-                                if newer {
-                                    if info.latest_tag != self.draft.skipped_update_tag
-                                        && ui.add(secondary_btn(l.pick("Скрыть", "Dismiss"), 22.0)).clicked()
-                                    {
-                                        self.draft.skipped_update_tag = info.latest_tag.clone();
-                                        changed = true;
-                                    }
-                                    if choice_pill(ui, l.pick("Обновить", "Update"), true) {
-                                        self.updater.open_modal();
-                                    }
-                                }
-                            }
-                        });
-                    });
-                });
+            ui.add_space(6.0);
+            update_settings_row(ui, &self.updater, l == Lang::Ru);
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.add(secondary_btn(l.pick("Открыть config.json", "Open config.json"), 26.0)).clicked() {
+                if ui
+                    .add(secondary_btn(
+                        ui.ctx(),
+                        l.pick("Открыть config.json", "Open config.json"),
+                        26.0,
+                    ))
+                    .clicked()
+                {
                     let p = AppConfig::config_path();
                     if let Some(dir) = p.parent() {
                         open_path(dir);
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(secondary_btn(l.pick("Выйти из monocap", "Quit monocap"), 26.0)).clicked() {
+                    if ui
+                        .add(secondary_btn(
+                            ui.ctx(),
+                            l.pick("Выйти из mono.cap", "Quit mono.cap"),
+                            26.0,
+                        ))
+                        .clicked()
+                    {
                         self.quit_app(ctx);
                     }
                 });
@@ -1410,7 +1372,7 @@ impl MonocapApp {
 
 impl eframe::App for MonocapApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        clear_color()
+        self.theme.tokens.clear_color()
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1453,8 +1415,13 @@ impl eframe::App for MonocapApp {
                 hide_hwnd(self.hwnd);
             } else if self.pending_reveal && is_vis {
                 self.pending_reveal = false;
+                self.theme.sync_now(ctx, self.hwnd);
                 show_hwnd_on_cursor_monitor(self.hwnd, false);
-                apply_dwm_style(self.hwnd);
+                apply_dwm_style_for_theme(
+                    self.hwnd,
+                    self.theme.tokens.is_dark,
+                    self.theme.tokens.border_colorref(),
+                );
                 self.repaint_burst = 3;
             }
         }
@@ -1475,13 +1442,30 @@ impl eframe::App for MonocapApp {
             }
         } else if self.startup_stage == 1 {
             self.startup_stage = 2;
+            self.theme.sync_now(ctx, self.hwnd);
             show_hwnd_on_cursor_monitor(self.hwnd, false);
-            apply_dwm_style(self.hwnd);
+            apply_dwm_style_for_theme(
+                self.hwnd,
+                self.theme.tokens.is_dark,
+                self.theme.tokens.border_colorref(),
+            );
             self.repaint_burst = 2;
         }
 
         if !is_vis && !force_render {
             return;
+        }
+
+        if is_vis {
+            self.theme.poll(ctx, self.hwnd);
+            if self.rebinding.is_none()
+                && !ctx.wants_keyboard_input()
+                && !self.updater.snapshot().modal_open
+                && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                self.set_visible(ctx, false);
+                return;
+            }
         }
 
         handle_frameless_resize(ctx);
@@ -1493,7 +1477,7 @@ impl eframe::App for MonocapApp {
         egui::CentralPanel::default()
             .frame(
                 Frame::none()
-                    .fill(BG_CANVAS)
+                    .fill(self.theme.tokens.bg)
                     .inner_margin(Margin::symmetric(14.0, 12.0)),
             )
             .show(ctx, |ui| {
@@ -1515,7 +1499,7 @@ impl eframe::App for MonocapApp {
 
         let mut restart_for_update = false;
         let is_ru = self.core.lang() == Lang::Ru;
-        update_modal_overlay(ctx, &self.updater, "monocap", is_ru, || {
+        update_modal_overlay(ctx, &self.updater, "mono.cap", is_ru, || {
             restart_for_update = true;
         });
         if restart_for_update {
@@ -1526,18 +1510,36 @@ impl eframe::App for MonocapApp {
         if self.repaint_burst > 0 {
             self.repaint_burst -= 1;
             ctx.request_repaint();
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(500));
+        } else if self.pending_reveal || self.startup_stage < 2 || self.screenshot_path.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if is_vis && is_window_visible(self.hwnd) {
+            let dl_active = self
+                .core
+                .ffmpeg_download_stage
+                .lock()
+                .ok()
+                .is_some_and(|s| s.is_some());
+            let interval = if self.rebinding.is_some() {
+                Duration::from_millis(16)
+            } else if self.toast.is_some() {
+                Duration::from_millis(350)
+            } else if st.running || st.saving || dl_active {
+                Duration::from_millis(1000)
+            } else {
+                Duration::from_millis(2000)
+            };
+            ctx.request_repaint_after(interval);
         }
     }
 }
 
 fn setting_row(ui: &mut egui::Ui, label: &str, right: impl FnOnce(&mut egui::Ui)) {
+    let th = active_tokens(ui.ctx());
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(label)
                 .font(FontId::new(12.0, FontFamily::Proportional))
-                .color(TEXT_SECONDARY),
+                .color(th.muted),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), right);
     });
@@ -1545,17 +1547,18 @@ fn setting_row(ui: &mut egui::Ui, label: &str, right: impl FnOnce(&mut egui::Ui)
 }
 
 fn choice_pill_resp(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
+    let th = active_tokens(ui.ctx());
     let btn = egui::Button::new(
         RichText::new(text)
             .font(FontId::new(11.0, FontFamily::Monospace))
-            .color(if selected { BG_CANVAS } else { TEXT_PRIMARY }),
+            .color(if selected { th.accent_fg } else { th.text }),
     )
-    .fill(if selected { TEXT_PRIMARY } else { BG_SURFACE })
+    .fill(if selected { th.accent } else { th.surface })
     .stroke(Stroke::new(
         1.0_f32,
-        if selected { TEXT_PRIMARY } else { BORDER_SUBTLE },
+        if selected { th.accent } else { th.border },
     ))
-    .rounding(Rounding::same(6.0))
+    .rounding(Rounding::same(th.radius_control))
     .min_size(Vec2::new(0.0, 24.0));
     ui.add(btn)
 }
@@ -1594,15 +1597,16 @@ fn held_modifiers_label() -> String {
     parts.join("+")
 }
 
-fn secondary_btn(text: &str, h: f32) -> egui::Button<'_> {
+fn secondary_btn<'a>(ctx: &egui::Context, text: &'a str, h: f32) -> egui::Button<'a> {
+    let th = active_tokens(ctx);
     egui::Button::new(
         RichText::new(text)
             .font(FontId::new(11.5, FontFamily::Proportional))
-            .color(TEXT_PRIMARY),
+            .color(th.text),
     )
-    .fill(BG_SURFACE)
-    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-    .rounding(Rounding::same(6.0))
+    .fill(th.surface)
+    .stroke(Stroke::new(1.0_f32, th.border))
+    .rounding(Rounding::same(th.radius_control))
     .min_size(Vec2::new(0.0, h))
 }
 

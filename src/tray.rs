@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use chrono::Local;
-use mono_core::win::{to_wide, wake_hidden_hwnd};
+use mono_core::win::{get_system_dpi, to_wide, wake_hidden_hwnd};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -29,10 +29,10 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, PostMessageW, PostQuitMessage,
+    GetMessageW, GetWindowLongPtrW, PostMessageW, PostQuitMessage,
     RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, SetWindowsHookExW, TrackPopupMenu,
     TranslateMessage, UnhookWindowsHookEx, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO,
-    KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON,
+    KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
     SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_COMMAND,
     WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_NCCREATE, WM_RBUTTONUP,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
@@ -755,7 +755,7 @@ pub fn spawn_tray_and_hotkeys(core: Arc<AppCore>) -> JoinHandle<()> {
             add_tray_icon(
                 hwnd,
                 if status.running { st.icon_on } else { st.icon_off },
-                l.pick("monocap — откаты и скриншоты", "monocap — replays & screenshots"),
+                l.pick("mono.cap — откаты и скриншоты", "mono.cap — replays & screenshots"),
             );
             st.tray_shown = true;
         }
@@ -913,9 +913,9 @@ unsafe extern "system" fn tray_wndproc(
                 let icon = if status.running { st.icon_on } else { st.icon_off };
                 let l = st.core.lang();
                 let tip = if status.running {
-                    l.pick("monocap — откат ВКЛ", "monocap — replay ON")
+                    l.pick("mono.cap — откат ВКЛ", "mono.cap — replay ON")
                 } else {
-                    l.pick("monocap — откат ВЫКЛ", "monocap — replay OFF")
+                    l.pick("mono.cap — откат ВЫКЛ", "mono.cap — replay OFF")
                 };
                 add_tray_icon(hwnd, icon, tip);
                 st.tray_shown = true;
@@ -928,9 +928,9 @@ unsafe extern "system" fn tray_wndproc(
                 let icon = if status.running { st.icon_on } else { st.icon_off };
                 let l = st.core.lang();
                 let tip = if status.running {
-                    l.pick("monocap — откат ВКЛ", "monocap — replay ON")
+                    l.pick("mono.cap — откат ВКЛ", "mono.cap — replay ON")
                 } else {
-                    l.pick("monocap — откат ВЫКЛ", "monocap — replay OFF")
+                    l.pick("mono.cap — откат ВЫКЛ", "mono.cap — replay OFF")
                 };
                 update_tray_icon(hwnd, icon, tip);
             }
@@ -1000,7 +1000,7 @@ unsafe fn show_context_menu(hwnd: HWND, core: &AppCore) {
         }
     };
 
-    add(MF_STRING, CMD_OPEN_UI, l.pick("Открыть monocap", "Open monocap"));
+    add(MF_STRING, CMD_OPEN_UI, l.pick("Открыть mono.cap", "Open mono.cap"));
     add(MF_STRING | MF_GRAYED, 0, &status_label);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     add(
@@ -1089,9 +1089,16 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
-/// Generates a crisp anti-aliased monochrome tray icon scaled to `SM_CXSMICON` (min 32x32).
+/// Builds a DPI-aware Neutral Studio tray `HICON` from embedded `icon_16.rgba` / `icon_32.rgba`.
+/// When `active == false`, dims the glyph alpha to signal that the replay buffer is stopped.
 unsafe fn create_tray_icon(active: bool) -> HICON {
-    let n = GetSystemMetrics(SM_CXSMICON).max(32);
+    let use_16 = get_system_dpi() <= 108;
+    let (n, src): (i32, &[u8]) = if use_16 {
+        (16, include_bytes!("../assets/icon_16.rgba"))
+    } else {
+        (32, include_bytes!("../assets/icon_32.rgba"))
+    };
+
     let mut bmi: BITMAPINFO = std::mem::zeroed();
     bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
     bmi.bmiHeader.biWidth = n;
@@ -1106,40 +1113,20 @@ unsafe fn create_tray_icon(active: bool) -> HICON {
         return null_mut();
     }
 
-    let nf = n as f32;
-    let center = (nf - 1.0) * 0.5;
-    let ring_r = nf * 0.39;
-    let ring_half = nf * 0.085;
-    let dot_r = nf * 0.185;
-    let shade: u8 = if active { 245 } else { 140 };
-
-    let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, (n * n * 4) as usize);
-    for y in 0..n {
-        let dy = y as f32 - center;
-        for x in 0..n {
-            let dx = x as f32 - center;
-            let r = (dx * dx + dy * dy).sqrt();
-            let ring_cov = (ring_half + 0.6 - (r - ring_r).abs()).clamp(0.0, 1.0);
-            let dot_cov = if active {
-                (dot_r + 0.6 - r).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let cov = ring_cov.max(dot_cov);
-            let idx = ((y * n + x) * 4) as usize;
-            if cov > 0.002 {
-                let c = if dot_cov > ring_cov { 255 } else { shade };
-                pixels[idx] = c;
-                pixels[idx + 1] = c;
-                pixels[idx + 2] = c;
-                pixels[idx + 3] = (cov * 255.0).round() as u8;
-            } else {
-                pixels[idx] = 0;
-                pixels[idx + 1] = 0;
-                pixels[idx + 2] = 0;
-                pixels[idx + 3] = 0;
-            }
-        }
+    let len = (n * n * 4) as usize;
+    let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, len);
+    for (dst, px) in pixels
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0.iter())
+    {
+        // RGBA -> BGRA; dim inactive state cleanly without changing glyph silhouette.
+        let scale = if active { 255u16 } else { 135u16 };
+        dst[0] = ((px[2] as u16 * scale) / 255) as u8;
+        dst[1] = ((px[1] as u16 * scale) / 255) as u8;
+        dst[2] = ((px[0] as u16 * scale) / 255) as u8;
+        dst[3] = ((px[3] as u16 * scale) / 255) as u8;
     }
 
     let mask_stride = (((n + 31) / 32) * 4) as usize;
@@ -1158,33 +1145,9 @@ unsafe fn create_tray_icon(active: bool) -> HICON {
     icon
 }
 
-/// Generates an anti-aliased 64x64 RGBA monochrome app icon for the eframe viewport.
+/// Embedded 64x64 RGBA Neutral Studio app icon for the eframe viewport.
 pub fn build_app_icon_rgba() -> Vec<u8> {
-    const N: usize = 64;
-    let mut out = vec![0u8; N * N * 4];
-    for y in 0..N {
-        let dy = y as f32 - 31.5;
-        for x in 0..N {
-            let dx = x as f32 - 31.5;
-            let r = (dx * dx + dy * dy).sqrt();
-            let plate_cov = (31.0 - r).clamp(0.0, 1.0);
-            let idx = (y * N + x) * 4;
-            if plate_cov <= 0.002 {
-                continue;
-            }
-            let ring_cov = (3.4 - (r - 24.25).abs()).clamp(0.0, 1.0);
-            let dot_cov = (12.0 - r).clamp(0.0, 1.0);
-            let fg_cov = ring_cov.max(dot_cov);
-            let cr = (17.0 * (1.0 - fg_cov) + 250.0 * fg_cov).round() as u8;
-            let cg = (17.0 * (1.0 - fg_cov) + 250.0 * fg_cov).round() as u8;
-            let cb = (20.0 * (1.0 - fg_cov) + 250.0 * fg_cov).round() as u8;
-            out[idx] = cr;
-            out[idx + 1] = cg;
-            out[idx + 2] = cb;
-            out[idx + 3] = (plate_cov * 255.0).round() as u8;
-        }
-    }
-    out
+    include_bytes!("../assets/icon_64.rgba").to_vec()
 }
 
 fn write_wide_buf(dst: &mut [u16], text: &str) {

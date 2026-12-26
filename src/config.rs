@@ -5,7 +5,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_OEM_6, VK_SNAPSHOT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_OEM_6, VK_SNAPSHOT,
+};
 
 use crate::i18n::Lang;
 
@@ -29,6 +31,23 @@ impl HotkeySpec {
 
     pub fn is_enabled(&self) -> bool {
         self.vk != 0
+    }
+
+    pub fn win32_mods(&self) -> u32 {
+        let mut m = MOD_NOREPEAT;
+        if self.ctrl {
+            m |= MOD_CONTROL;
+        }
+        if self.alt {
+            m |= MOD_ALT;
+        }
+        if self.shift {
+            m |= MOD_SHIFT;
+        }
+        if self.win {
+            m |= MOD_WIN;
+        }
+        m
     }
 
     pub fn label(&self) -> String {
@@ -147,6 +166,8 @@ pub struct AppConfig {
     pub clips_dir: String,
     pub save_png: bool,
     pub screenshots_dir: String,
+    #[serde(default)]
+    pub debug_screenshots: bool,
     pub notifications: bool,
     #[serde(default = "default_true")]
     pub save_sound: bool,
@@ -180,6 +201,7 @@ impl Default for AppConfig {
             clips_dir: default_clips_dir().to_string_lossy().into_owned(),
             save_png: true,
             screenshots_dir: default_screenshots_dir().to_string_lossy().into_owned(),
+            debug_screenshots: false,
             notifications: true,
             save_sound: true,
             save_chime_volume: 1.0,
@@ -336,6 +358,9 @@ mod tests {
         assert_eq!(cfg, parsed);
         assert_eq!(cfg.hk_replay.label(), "Ctrl+]");
         assert_eq!(cfg.hk_region.label(), "Win+Shift+S");
+        assert!(!cfg.debug_screenshots);
+        assert_eq!(cfg.hk_region.win32_mods(), MOD_WIN | MOD_SHIFT | MOD_NOREPEAT);
+        assert_eq!(cfg.hk_window.win32_mods(), MOD_ALT | MOD_NOREPEAT);
         assert!(!HotkeySpec::DISABLED.is_enabled());
         assert_eq!(HotkeySpec::DISABLED.label(), "Выкл");
         assert_eq!(vk_name(0x60), "Num0");

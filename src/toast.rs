@@ -20,9 +20,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
     GetWindowLongPtrW, KillTimer, PostMessageW, RegisterClassW, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CREATESTRUCTW,
-    GWLP_USERDATA, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    ULW_ALPHA, WM_APP, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_NCCREATE, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GWLP_USERDATA, HWND_TOPMOST, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_MOUSEACTIVATE,
+    WM_NCCREATE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::annotate::draw_filled_circle_aa;
@@ -80,6 +81,7 @@ struct OsdState {
     target_x: i32,
     target_y: i32,
     visible: bool,
+    hold_rendered: bool,
 }
 
 impl Drop for OsdState {
@@ -313,6 +315,7 @@ unsafe fn run_osd_window() {
         target_x: 0,
         target_y: 20,
         visible: false,
+        hold_rendered: false,
     });
     let state_ptr: *mut OsdState = Box::into_raw(state);
 
@@ -369,8 +372,10 @@ unsafe extern "system" fn osd_wndproc(
     match msg {
         WM_CREATE => 0,
         WM_ERASEBKGND => 1,
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
         WM_SHOW_OSD => {
             let was_visible = st.visible;
+            st.hold_rendered = false;
             let (tx, ty) = active_monitor_target();
             st.target_x = tx;
             st.target_y = ty;
@@ -390,6 +395,7 @@ unsafe extern "system" fn osd_wndproc(
             render_osd_frame(st, &label);
             let show_y = if was_visible {
                 apply_layered(hwnd, st, st.target_y, 255);
+                st.hold_rendered = true;
                 st.target_y
             } else {
                 apply_layered(hwnd, st, st.target_y - 14, 0);
@@ -406,7 +412,8 @@ unsafe extern "system" fn osd_wndproc(
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             st.visible = true;
-            SetTimer(hwnd, TIMER_ID, TIMER_INTERVAL_MS, None);
+            let first_tick = if was_visible { HOLD_MS as u32 } else { TIMER_INTERVAL_MS };
+            SetTimer(hwnd, TIMER_ID, first_tick, None);
             0
         }
         WM_TIMER => {
@@ -427,8 +434,18 @@ unsafe extern "system" fn osd_wndproc(
                 let alpha = (255.0 * ease_out).round() as u8;
                 apply_layered(hwnd, st, y, alpha);
             } else if ms < IN_MS + HOLD_MS {
-                apply_layered(hwnd, st, st.target_y, 255);
+                if !st.hold_rendered {
+                    apply_layered(hwnd, st, st.target_y, 255);
+                    st.hold_rendered = true;
+                }
+                // Sleep cleanly until fade-out begins instead of redrawing 120Hz while static.
+                let rem = (IN_MS + HOLD_MS - ms).max(16) as u32;
+                SetTimer(hwnd, TIMER_ID, rem, None);
             } else {
+                if st.hold_rendered {
+                    st.hold_rendered = false;
+                    SetTimer(hwnd, TIMER_ID, TIMER_INTERVAL_MS, None);
+                }
                 let out_ms = ms - IN_MS - HOLD_MS;
                 if out_ms >= OUT_MS {
                     KillTimer(hwnd, TIMER_ID);

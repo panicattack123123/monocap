@@ -16,9 +16,10 @@ use mono_core::widgets::{
     update_settings_row,
 };
 use mono_core::win::{
-    apply_dwm_style_for_theme, get_foreground_hwnd, hide_hwnd, is_autostart_enabled,
-    is_window_visible, park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_autostart,
-    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, wake_hidden_hwnd, SingleInstanceGuard,
+    apply_dwm_style_for_theme, get_foreground_hwnd, hide_hwnd, hide_window_and_restore_focus,
+    is_autostart_enabled, is_window_visible, park_hwnd_offscreen, position_hwnd_on_cursor_monitor,
+    set_autostart, show_window_fullscreen_aware, wake_hidden_hwnd, MonitorTarget, RevealOptions,
+    SingleInstanceGuard, WindowAnchor,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -72,6 +73,8 @@ pub struct MonocapApp {
     pending_reveal: bool,
     repaint_burst: u8,
     force_quit: bool,
+    prev_fg_hwnd: isize,
+    temp_topmost: bool,
 
     screenshot_path: Option<String>,
     screenshot_started: Instant,
@@ -115,25 +118,14 @@ impl MonocapApp {
             let g_wait = g.clone();
             let c_wait = core.clone();
             thread::spawn(move || {
-                while !c_wait.stop.load(Ordering::Relaxed) {
-                    if g_wait.wait_show_requested(500) && !c_wait.stop.load(Ordering::Relaxed) {
-                        c_wait.push_ui(UiEvent::ShowWindow);
+                while g_wait.wait_show_until_stopped() {
+                    if c_wait.stop.load(Ordering::Relaxed) {
+                        break;
                     }
+                    c_wait.push_ui(UiEvent::ShowWindow);
                 }
             });
         }
-
-        spawn_hidden_poll_guard(
-            hwnd,
-            {
-                let c = core.clone();
-                move || c.visible.load(Ordering::Relaxed)
-            },
-            {
-                let c = core.clone();
-                move || c.stop.load(Ordering::Relaxed)
-            },
-        );
 
         let draft = core.config.lock().map(|c| c.clone()).unwrap_or_default();
         let displays = probe_hardware().displays;
@@ -190,6 +182,8 @@ impl MonocapApp {
             pending_reveal: false,
             repaint_burst: 2,
             force_quit: false,
+            prev_fg_hwnd: 0,
+            temp_topmost: false,
             screenshot_path,
             screenshot_started: Instant::now(),
             screenshot_requested: false,
@@ -210,7 +204,21 @@ impl MonocapApp {
                 wake_hidden_hwnd(self.hwnd);
                 ctx.request_repaint();
             } else {
-                show_hwnd_on_cursor_monitor(self.hwnd, false);
+                let out = show_window_fullscreen_aware(
+                    self.hwnd,
+                    RevealOptions {
+                        width_logical: 540.0,
+                        height_logical: 520.0,
+                        anchor: WindowAnchor::Center,
+                        monitor: MonitorTarget::Cursor,
+                        always_topmost: false,
+                        toolwindow: false,
+                    },
+                );
+                if out.prev_fg_hwnd != 0 {
+                    self.prev_fg_hwnd = out.prev_fg_hwnd;
+                }
+                self.temp_topmost = out.topmost_applied;
                 apply_dwm_style_for_theme(
                     self.hwnd,
                     self.theme.tokens.is_dark,
@@ -224,7 +232,9 @@ impl MonocapApp {
             self.pending_reveal = false;
             self.repaint_burst = 0;
             self.cancel_rebind();
-            hide_hwnd(self.hwnd);
+            let prev = std::mem::take(&mut self.prev_fg_hwnd);
+            let drop_tm = std::mem::take(&mut self.temp_topmost);
+            hide_window_and_restore_focus(self.hwnd, prev, drop_tm);
         }
     }
 
@@ -1221,17 +1231,23 @@ impl MonocapApp {
                 ui.label(
                     RichText::new(format!(
                         "{}: {}",
-                        l.pick("Заняты другой программой", "Busy (used by another app)"),
+                        l.pick(
+                            "Заняты другой программой (хук-фоллбэк, без admin-окон)",
+                            "Busy in another app (hook fallback, no elevated windows)",
+                        ),
                         busy.join(", ")
                     ))
                     .font(FontId::new(10.5, FontFamily::Monospace))
                     .color(th.warn),
                 );
-                if busy.iter().any(|b| b.eq_ignore_ascii_case("Win+Shift+S")) {
+                if busy
+                    .iter()
+                    .any(|b| b.eq_ignore_ascii_case("Win+Shift+S") || b.eq_ignore_ascii_case("PrintScreen"))
+                {
                     ui.label(
                         RichText::new(l.pick(
-                            "Подсказка: Win+Shift+S занят Windows Snipping Tool — кликни выше, чтобы переназначить",
-                            "Tip: Win+Shift+S is reserved by Windows Snipping Tool — click above to rebind",
+                            "Подсказка: хоткей занят Windows Snipping Tool — работает через хук (блокируется UIPI поверх Диспетчера задач и admin-игр). Кликни выше, чтобы переназначить",
+                            "Tip: reserved by Windows Snipping Tool — running via hook fallback (blocked by UIPI over Task Manager / admin games). Click above to rebind",
                         ))
                         .font(FontId::new(10.5, FontFamily::Proportional))
                         .color(th.muted),
@@ -1412,11 +1428,27 @@ impl eframe::App for MonocapApp {
                 self.was_visible = false;
                 self.pending_reveal = false;
                 self.repaint_burst = 0;
-                hide_hwnd(self.hwnd);
+                let prev = std::mem::take(&mut self.prev_fg_hwnd);
+                let drop_tm = std::mem::take(&mut self.temp_topmost);
+                hide_window_and_restore_focus(self.hwnd, prev, drop_tm);
             } else if self.pending_reveal && is_vis {
                 self.pending_reveal = false;
                 self.theme.sync_now(ctx, self.hwnd);
-                show_hwnd_on_cursor_monitor(self.hwnd, false);
+                let out = show_window_fullscreen_aware(
+                    self.hwnd,
+                    RevealOptions {
+                        width_logical: 540.0,
+                        height_logical: 520.0,
+                        anchor: WindowAnchor::Center,
+                        monitor: MonitorTarget::Cursor,
+                        always_topmost: false,
+                        toolwindow: false,
+                    },
+                );
+                if out.prev_fg_hwnd != 0 {
+                    self.prev_fg_hwnd = out.prev_fg_hwnd;
+                }
+                self.temp_topmost = out.topmost_applied;
                 apply_dwm_style_for_theme(
                     self.hwnd,
                     self.theme.tokens.is_dark,
@@ -1426,24 +1458,43 @@ impl eframe::App for MonocapApp {
             }
         }
 
-        // Frame 0 always renders once (even when --minimized, parked offscreen) so GL swapchain is valid.
+        // Frame 0 always renders once (even when --minimized, parked offscreen with active=false)
+        // so GL swapchain is valid without stealing focus or desyncing winit's VISIBLE flag.
         let mut force_render = false;
         if self.startup_stage == 0 {
             force_render = true;
+            self.startup_stage = 1;
             if self.hide_after_first_frame {
-                self.startup_stage = 2;
-                self.hide_after_first_frame = false;
                 self.was_visible = false;
                 self.core.visible.store(false, Ordering::Relaxed);
                 is_vis = false;
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            } else {
-                self.startup_stage = 1;
+                ctx.request_repaint();
             }
         } else if self.startup_stage == 1 {
             self.startup_stage = 2;
+            if self.hide_after_first_frame {
+                self.hide_after_first_frame = false;
+                self.was_visible = false;
+                self.core.visible.store(false, Ordering::Relaxed);
+                hide_hwnd(self.hwnd);
+                return;
+            }
             self.theme.sync_now(ctx, self.hwnd);
-            show_hwnd_on_cursor_monitor(self.hwnd, false);
+            let out = show_window_fullscreen_aware(
+                self.hwnd,
+                RevealOptions {
+                    width_logical: 540.0,
+                    height_logical: 520.0,
+                    anchor: WindowAnchor::Center,
+                    monitor: MonitorTarget::Cursor,
+                    always_topmost: false,
+                    toolwindow: false,
+                },
+            );
+            if out.prev_fg_hwnd != 0 {
+                self.prev_fg_hwnd = out.prev_fg_hwnd;
+            }
+            self.temp_topmost = out.topmost_applied;
             apply_dwm_style_for_theme(
                 self.hwnd,
                 self.theme.tokens.is_dark,

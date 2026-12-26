@@ -1,26 +1,32 @@
 //! ShareX-style screenshots: active monitor, active window, and frozen interactive region overlay.
 //! Copies directly to the Windows clipboard (`CF_DIB`) and saves PNGs asynchronously.
 
-use std::fs::{self, File};
-use std::io::BufWriter;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GlobalFree, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, GetLastError, GlobalFree, COLORREF, ERROR_ACCESS_DENIED, HANDLE, HINSTANCE, HWND,
+    LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, GdiFlush, GetDC,
-    GetMonitorInfoW, GetStockObject, InvalidateRect, MonitorFromPoint, ReleaseDC, RoundRect,
-    SelectObject, SetBkMode, SetTextColor, TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HOLLOW_BRUSH, HPEN, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    GetMonitorInfoW, GetStockObject, InvalidateRect, MonitorFromPoint, MonitorFromWindow,
+    ReleaseDC, RoundRect, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TextOutW,
+    UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC,
+    HFONT, HGDIOBJ, HOLLOW_BRUSH, HPEN, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    PS_SOLID, SRCCOPY, TRANSPARENT,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -30,31 +36,339 @@ use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, CreateEventW, GetCurrentProcess, GetCurrentThreadId, OpenProcess,
+    OpenProcessToken, QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus,
+    UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW,
-    GWLP_USERDATA, HCURSOR, IDC_ARROW, IDC_CROSS, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, WM_CREATE, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT,
-    WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetAncestor, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsZoomed, KillTimer, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, TranslateMessage, CREATESTRUCTW, GA_ROOT, GWLP_USERDATA, GWL_EXSTYLE, HCURSOR,
+    HWND_TOPMOST, IDC_ARROW, IDC_CROSS, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE, WM_APP, WM_CREATE, WM_DESTROY, WM_ERASEBKGND,
+    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::annotate::{
     draw_arrow_aa, draw_ellipse_aa, draw_filled_circle_aa, draw_segment_aa,
     rasterize_annotations_into_bgra, AnnotColor, AnnotTool, Annotation,
 };
+use crate::config::AppConfig;
+use crate::i18n::Lang;
 
 const CF_DIB: u32 = 8;
+const OVERLAY_ESC_HK_ID: i32 = 1;
+const OVERLAY_ESC_TIMER_ID: usize = 1;
+const WM_CANCEL_OVERLAY: u32 = WM_APP + 99;
+const MAX_DEBUG_LOG_BYTES: u64 = 2 * 1024 * 1024;
 
 static OVERLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static OVERLAY_CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Returns true while the interactive region screenshot overlay is starting or open.
+pub fn is_region_overlay_active() -> bool {
+    OVERLAY_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Immediately cancels the active region screenshot overlay from any thread (e.g. `WH_KEYBOARD_LL`).
+pub fn cancel_region_overlay() -> bool {
+    if !OVERLAY_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    OVERLAY_CANCEL_REQUESTED.store(true, Ordering::Release);
+    let hwnd = OVERLAY_HWND.load(Ordering::Acquire) as HWND;
+    unsafe {
+        if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+            PostMessageW(hwnd, WM_CANCEL_OVERLAY, 0, 0);
+        }
+    }
+    true
+}
+static DEBUG_LOG_CLI: AtomicBool = AtomicBool::new(false);
+static DEBUG_LOG_CFG: AtomicBool = AtomicBool::new(false);
+static DEBUG_LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static SELF_ELEVATED: OnceLock<bool> = OnceLock::new();
+
+/// Opt-in diagnostic logging control (strictly off by default; zero disk I/O unless enabled).
+pub fn init_debug_logging(cli_flag: bool, config_flag: bool) {
+    DEBUG_LOG_CLI.store(cli_flag, Ordering::Relaxed);
+    DEBUG_LOG_CFG.store(config_flag, Ordering::Relaxed);
+    if is_debug_logging_enabled() {
+        debug_log(&format!(
+            "init debug_screenshots enabled (cli={cli_flag}, config={config_flag}, self_elevated={})",
+            is_self_elevated()
+        ));
+    }
+}
+
+pub fn set_debug_logging_config(config_flag: bool) {
+    let was = is_debug_logging_enabled();
+    DEBUG_LOG_CFG.store(config_flag, Ordering::Relaxed);
+    let now = is_debug_logging_enabled();
+    if now && !was {
+        debug_log(&format!(
+            "config enabled debug_screenshots (self_elevated={})",
+            is_self_elevated()
+        ));
+    }
+}
+
+pub fn is_debug_logging_enabled() -> bool {
+    DEBUG_LOG_CLI.load(Ordering::Relaxed) || DEBUG_LOG_CFG.load(Ordering::Relaxed)
+}
+
+fn debug_log_path() -> PathBuf {
+    AppConfig::config_path()
+        .parent()
+        .map(|p| p.join("screenshots.log"))
+        .unwrap_or_else(|| PathBuf::from("screenshots.log"))
+}
+
+/// Zero-allocation diagnostic log macro (evaluates format args only when debug logging is enabled).
+macro_rules! dlog {
+    ($($arg:tt)*) => {
+        if is_debug_logging_enabled() {
+            debug_log(&format!($($arg)*));
+        }
+    };
+}
+
+pub fn debug_log(line: &str) {
+    if !is_debug_logging_enabled() {
+        return;
+    }
+    let lock = DEBUG_LOG_LOCK.get_or_init(|| Mutex::new(()));
+    let Ok(_guard) = lock.lock() else {
+        return;
+    };
+    let path = debug_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > MAX_DEBUG_LOG_BYTES {
+        let _ = fs::write(&path, b"");
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let _ = writeln!(f, "[{ts}] {line}");
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ShotContext {
+    pub hotkey: String,
+    pub mechanism: &'static str,
+    pub replay_running: bool,
+    pub lang: Lang,
+}
+
+impl Default for ShotContext {
+    fn default() -> Self {
+        Self {
+            hotkey: String::new(),
+            mechanism: "unknown",
+            replay_running: false,
+            lang: Lang::En,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ForegroundInfo {
+    hwnd: isize,
+    pid: u32,
+    exe: String,
+    is_elevated: Option<bool>,
+    elevation_detail: &'static str,
+    is_topmost: bool,
+    display_affinity: Option<u32>,
+    window_rect: Option<(i32, i32, i32, i32)>,
+    dwm_bounds: Option<(i32, i32, i32, i32)>,
+    dwm_hr: i32,
+    dpi: u32,
+}
+
+impl ForegroundInfo {
+    fn format_log(&self) -> String {
+        let aff = match self.display_affinity {
+            Some(a) if a == WDA_NONE => "WDA_NONE(0x0)".to_string(),
+            Some(a) if a == WDA_MONITOR => "WDA_MONITOR(0x1)".to_string(),
+            Some(a) if a == WDA_EXCLUDEFROMCAPTURE => "WDA_EXCLUDEFROMCAPTURE(0x11)".to_string(),
+            Some(a) => format!("0x{a:X}"),
+            None => "err".to_string(),
+        };
+        format!(
+            "hwnd=0x{:X} exe={} pid={} elevated={:?}({}) topmost={} affinity={} dpi={} win_rect={:?} dwm_bounds={:?} dwm_hr=0x{:08X}",
+            self.hwnd as usize,
+            self.exe,
+            self.pid,
+            self.is_elevated,
+            self.elevation_detail,
+            self.is_topmost,
+            aff,
+            self.dpi,
+            self.window_rect,
+            self.dwm_bounds,
+            self.dwm_hr as u32
+        )
+    }
+}
+
+fn is_self_elevated() -> bool {
+    *SELF_ELEVATED.get_or_init(|| unsafe {
+        let mut token: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elev as *mut _ as *mut _,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        ok != 0 && elev.TokenIsElevated != 0
+    })
+}
+
+fn query_pid_elevation(pid: u32) -> (Option<bool>, &'static str) {
+    if pid == 0 {
+        return (None, "pid0");
+    }
+    unsafe {
+        let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if hproc.is_null() {
+            let err = GetLastError();
+            if err == ERROR_ACCESS_DENIED && !is_self_elevated() {
+                return (Some(true), "access_denied_proc");
+            }
+            return (None, "open_proc_err");
+        }
+        let mut token: HANDLE = null_mut();
+        let tok_ok = OpenProcessToken(hproc, TOKEN_QUERY, &mut token);
+        if tok_ok == 0 {
+            let err = GetLastError();
+            CloseHandle(hproc);
+            // From a standard-integrity process, OpenProcessToken(TOKEN_QUERY) returns
+            // ERROR_ACCESS_DENIED specifically on elevated / higher-integrity targets.
+            if err == ERROR_ACCESS_DENIED && !is_self_elevated() {
+                return (Some(true), "access_denied_token");
+            }
+            return (None, "open_token_err");
+        }
+        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elev as *mut _ as *mut _,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        CloseHandle(hproc);
+        if ok != 0 {
+            if elev.TokenIsElevated != 0 {
+                (Some(true), "token_elevated")
+            } else {
+                (Some(false), "normal")
+            }
+        } else {
+            (None, "token_info_err")
+        }
+    }
+}
+
+fn inspect_foreground_window(raw_hwnd: isize) -> ForegroundInfo {
+    if raw_hwnd == 0 {
+        return ForegroundInfo {
+            hwnd: 0,
+            pid: 0,
+            exe: "none".to_string(),
+            is_elevated: None,
+            elevation_detail: "no_hwnd",
+            is_topmost: false,
+            display_affinity: None,
+            window_rect: None,
+            dwm_bounds: None,
+            dwm_hr: -1,
+            dpi: 0,
+        };
+    }
+    unsafe {
+        let raw = raw_hwnd as HWND;
+        let root = GetAncestor(raw, GA_ROOT);
+        let hwnd = if root.is_null() { raw } else { root };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let exe = exe_stem_for_hwnd(hwnd as isize).unwrap_or_else(|| "unknown".to_string());
+        let (is_elevated, elevation_detail) = query_pid_elevation(pid);
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let is_topmost = (ex_style & WS_EX_TOPMOST) != 0;
+        let mut aff = 0u32;
+        let display_affinity = if GetWindowDisplayAffinity(hwnd, &mut aff) != 0 {
+            Some(aff)
+        } else {
+            None
+        };
+        let mut wr: RECT = std::mem::zeroed();
+        let window_rect = if GetWindowRect(hwnd, &mut wr) != 0 {
+            Some((wr.left, wr.top, wr.right, wr.bottom))
+        } else {
+            None
+        };
+        let mut dr: RECT = std::mem::zeroed();
+        let dwm_hr = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            &mut dr as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        );
+        let dwm_bounds = if dwm_hr == 0 {
+            Some((dr.left, dr.top, dr.right, dr.bottom))
+        } else {
+            None
+        };
+        let dpi = GetDpiForWindow(hwnd);
+        ForegroundInfo {
+            hwnd: hwnd as isize,
+            pid,
+            exe,
+            is_elevated,
+            elevation_detail,
+            is_topmost,
+            display_affinity,
+            window_rect,
+            dwm_bounds,
+            dwm_hr,
+            dpi,
+        }
+    }
+}
+
+struct OverlayGuard;
+impl Drop for OverlayGuard {
+    fn drop(&mut self) {
+        OVERLAY_HWND.store(0, Ordering::Release);
+        OVERLAY_CANCEL_REQUESTED.store(false, Ordering::Release);
+        OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
 
 #[derive(Clone)]
 pub struct ImageBgra {
@@ -91,25 +405,61 @@ pub struct SavedShot {
     pub height: u32,
 }
 
-pub fn capture_active_monitor_async<F>(dir: PathBuf, save_file: bool, on_done: F)
-where
+pub fn capture_active_monitor_async<F>(
+    dir: PathBuf,
+    save_file: bool,
+    ctx: ShotContext,
+    on_done: F,
+) where
     F: FnOnce(Result<SavedShot, String>) + Send + 'static,
 {
-    let prefix = foreground_process_name();
-    let img = capture_active_monitor();
-    finish_shot(img, prefix, dir, save_file, on_done);
+    let fg_hwnd = foreground_hwnd();
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe {
+        GetCursorPos(&mut pt);
+    }
+    thread::spawn(move || {
+        let fg = inspect_foreground_window(fg_hwnd);
+        let prefix = sanitize_prefix(&fg.exe);
+        debug_log(&format!(
+            "trigger mode=Monitor hotkey='{}' via={} replay_active={} cursor=({},{}) fg=[{}]",
+            ctx.hotkey,
+            ctx.mechanism,
+            ctx.replay_running,
+            pt.x,
+            pt.y,
+            fg.format_log()
+        ));
+        let img = capture_active_monitor_at(pt, &ctx);
+        finish_shot_on_worker(img, prefix, dir, save_file, on_done);
+    });
 }
 
-pub fn capture_active_window_async<F>(dir: PathBuf, save_file: bool, on_done: F)
-where
+pub fn capture_active_window_async<F>(
+    dir: PathBuf,
+    save_file: bool,
+    ctx: ShotContext,
+    on_done: F,
+) where
     F: FnOnce(Result<SavedShot, String>) + Send + 'static,
 {
-    let prefix = foreground_process_name();
-    let img = capture_active_window();
-    finish_shot(img, prefix, dir, save_file, on_done);
+    let fg_hwnd = foreground_hwnd();
+    thread::spawn(move || {
+        let fg = inspect_foreground_window(fg_hwnd);
+        let prefix = sanitize_prefix(&fg.exe);
+        debug_log(&format!(
+            "trigger mode=Window hotkey='{}' via={} replay_active={} fg=[{}]",
+            ctx.hotkey,
+            ctx.mechanism,
+            ctx.replay_running,
+            fg.format_log()
+        ));
+        let img = capture_active_window_for(&fg, &ctx);
+        finish_shot_on_worker(img, prefix, dir, save_file, on_done);
+    });
 }
 
-pub fn capture_region_async<F>(dir: PathBuf, save_file: bool, on_done: F)
+pub fn capture_region_async<F>(dir: PathBuf, save_file: bool, ctx: ShotContext, on_done: F)
 where
     F: FnOnce(Result<SavedShot, String>) + Send + 'static,
 {
@@ -117,12 +467,46 @@ where
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
+        let existing = OVERLAY_HWND.load(Ordering::Acquire) as HWND;
+        let raised = unsafe {
+            if !existing.is_null() && IsWindow(existing) != 0 {
+                let mut note = String::new();
+                SetWindowPos(
+                    existing,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = force_foreground_window(existing, &mut note);
+                true
+            } else {
+                false
+            }
+        };
+        debug_log(&format!(
+            "trigger mode=Region hotkey='{}' via={} ignored: overlay_already_active (re_raised={raised})",
+            ctx.hotkey, ctx.mechanism
+        ));
         return;
     }
-    let prefix = foreground_process_name();
+
+    OVERLAY_CANCEL_REQUESTED.store(false, Ordering::Release);
+    let fg_hwnd = foreground_hwnd();
     thread::spawn(move || {
-        let res = run_region_overlay();
-        OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
+        let _guard = OverlayGuard;
+        let fg = inspect_foreground_window(fg_hwnd);
+        let prefix = sanitize_prefix(&fg.exe);
+        debug_log(&format!(
+            "trigger mode=Region hotkey='{}' via={} replay_active={} fg=[{}]",
+            ctx.hotkey,
+            ctx.mechanism,
+            ctx.replay_running,
+            fg.format_log()
+        ));
+        let res = run_region_overlay(&fg, &ctx);
         match res {
             Ok(Some(img)) => {
                 if let Err(e) = copy_to_clipboard(&img) {
@@ -139,13 +523,18 @@ where
                     }));
                 }
             }
-            Ok(None) => {} // cancelled by Esc / right-click
-            Err(e) => on_done(Err(e)),
+            Ok(None) => {
+                debug_log("region result=cancelled");
+            }
+            Err(e) => {
+                debug_log(&format!("region result=error('{e}')"));
+                on_done(Err(e));
+            }
         }
     });
 }
 
-fn finish_shot<F>(
+fn finish_shot_on_worker<F>(
     img: Result<ImageBgra, String>,
     prefix: String,
     dir: PathBuf,
@@ -168,11 +557,12 @@ fn finish_shot<F>(
                 }));
                 return;
             }
-            thread::spawn(move || {
-                on_done(save_png(&img, &dir, &prefix));
-            });
+            on_done(save_png(&img, &dir, &prefix));
         }
-        Err(e) => on_done(Err(e)),
+        Err(e) => {
+            debug_log(&format!("capture failed: {e}"));
+            on_done(Err(e));
+        }
     }
 }
 
@@ -187,73 +577,361 @@ fn virtual_desktop_rect() -> (i32, i32, i32, i32) {
     }
 }
 
-fn capture_active_monitor() -> Result<ImageBgra, String> {
+fn capture_active_monitor_at(pt: POINT, ctx: &ShotContext) -> Result<ImageBgra, String> {
+    // Prefer active fullscreen monitor when a fullscreen app has focus (even if cursor is on another display).
+    if let Some(mon) = mono_core::win::active_monitor_for_hotkey(0) {
+        let r = mon.monitor;
+        if r.width() > 0 && r.height() > 0 {
+            return capture_rect(r.left, r.top, r.width(), r.height(), ctx);
+        }
+    }
     unsafe {
-        let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
         let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let mut mi: MONITORINFO = std::mem::zeroed();
         mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
         if GetMonitorInfoW(hmon, &mut mi) == 0 {
             let (vx, vy, vw, vh) = virtual_desktop_rect();
-            return capture_rect(vx, vy, vw, vh);
+            return capture_rect(vx, vy, vw, vh, ctx);
         }
         let r = mi.rcMonitor;
-        capture_rect(r.left, r.top, r.right - r.left, r.bottom - r.top)
+        capture_rect(r.left, r.top, r.right - r.left, r.bottom - r.top, ctx)
     }
 }
 
-fn capture_active_window() -> Result<ImageBgra, String> {
+fn clip_window_bounds(
+    bounds: (i32, i32, i32, i32),
+    clip: (i32, i32, i32, i32),
+) -> Option<(i32, i32, i32, i32)> {
+    let left = bounds.0.max(clip.0);
+    let top = bounds.1.max(clip.1);
+    let right = bounds.2.min(clip.2);
+    let bottom = bounds.3.min(clip.3);
+    if right <= left || bottom <= top {
+        None
+    } else {
+        Some((left, top, right - left, bottom - top))
+    }
+}
+
+fn capture_active_window_for(fg: &ForegroundInfo, ctx: &ShotContext) -> Result<ImageBgra, String> {
+    if fg.hwnd == 0 {
+        return Err("No active window".to_string());
+    }
     unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
-            return Err("No active window".to_string());
+        let hwnd = fg.hwnd as HWND;
+        if IsIconic(hwnd) != 0 {
+            return Err("Active window is minimized".to_string());
         }
-        let mut r: RECT = std::mem::zeroed();
-        let hr = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
-            &mut r as *mut RECT as *mut _,
-            std::mem::size_of::<RECT>() as u32,
-        );
-        if hr != 0 && GetWindowRect(hwnd, &mut r) == 0 {
-            return Err("Failed to query window bounds".to_string());
-        }
+
+        // Prefer DWMWA_EXTENDED_FRAME_BOUNDS (no invisible shadow borders); fall back to GetWindowRect
+        // if DWM fails or reports an empty rect.
+        let raw_bounds = fg
+            .dwm_bounds
+            .filter(|&(l, t, r, b)| r > l && b > t)
+            .or_else(|| fg.window_rect.filter(|&(l, t, r, b)| r > l && b > t))
+            .ok_or_else(|| "Failed to query window bounds".to_string())?;
+
         let (vx, vy, vw, vh) = virtual_desktop_rect();
-        let left = r.left.max(vx);
-        let top = r.top.max(vy);
-        let right = r.right.min(vx + vw);
-        let bottom = r.bottom.min(vy + vh);
-        if right <= left || bottom <= top {
-            return Err("Active window is off-screen".to_string());
+        let mut clip = (vx, vy, vx + vw, vy + vh);
+        // Maximized windows (especially on GetWindowRect fallback) can overhang by ~7px onto a neighbor monitor.
+        if IsZoomed(hwnd) != 0 {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                let mr = mi.rcMonitor;
+                clip = (
+                    clip.0.max(mr.left),
+                    clip.1.max(mr.top),
+                    clip.2.min(mr.right),
+                    clip.3.min(mr.bottom),
+                );
+            }
         }
-        capture_rect(left, top, right - left, bottom - top)
+
+        let (x, y, w, h) = clip_window_bounds(raw_bounds, clip)
+            .ok_or_else(|| "Active window is off-screen or empty".to_string())?;
+        if fg.display_affinity == Some(WDA_EXCLUDEFROMCAPTURE)
+            || fg.display_affinity == Some(WDA_MONITOR)
+        {
+            debug_log(&format!(
+                "window capture note: target has display affinity {:?} (OS may mask window content)",
+                fg.display_affinity
+            ));
+        }
+        capture_rect(x, y, w, h, ctx)
     }
 }
 
-fn capture_rect(x: i32, y: i32, w: i32, h: i32) -> Result<ImageBgra, String> {
+fn capture_rect(x: i32, y: i32, w: i32, h: i32, ctx: &ShotContext) -> Result<ImageBgra, String> {
     if w <= 0 || h <= 0 {
         return Err("Empty capture area".to_string());
     }
-    if let Some(img) = try_capture_rect_dxgi(x, y, w, h) {
+    if let Some(img) = try_capture_rect_dxgi(x, y, w, h, ctx) {
         return Ok(img);
     }
-    capture_rect_gdi(x, y, w, h)
+    capture_rect_gdi(x, y, w, h, "full_fallback")
 }
 
-fn try_capture_rect_dxgi(x: i32, y: i32, w: i32, h: i32) -> Option<ImageBgra> {
+/// Converts IEEE 754 binary16 (f16) to f32 without external crates.
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) & 1) as u32;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let mant = (bits & 0x3FF) as u32;
+    let f_bits = if exp == 0 {
+        if mant == 0 {
+            sign << 31
+        } else {
+            let mut m = mant;
+            let mut e: i32 = -14;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3FF;
+            (sign << 31) | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        (sign << 31) | (0xFF << 23) | (mant << 13)
+    } else {
+        (sign << 31) | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(f_bits)
+}
+
+fn scrgb_linear_to_srgb_u8(v: f32, sdr_white_scale: f32) -> u8 {
+    if !v.is_finite() || v <= 0.0 {
+        return 0;
+    }
+    let scale = if sdr_white_scale.is_finite() && sdr_white_scale > 0.2 {
+        sdr_white_scale
+    } else {
+        1.0
+    };
+    let mut n = v / scale;
+    // Soft highlight roll-off above 0.90 only when HDR headroom exceeds 1.0,
+    // preserving exact 1:1 SDR white (1.0 -> 255) on SDR displays.
+    if n > 1.0 {
+        let k = 0.90_f32;
+        let r = 1.0 - k;
+        n = k + r * ((n - k) / (r + (n - k)));
+    }
+    let c = n.clamp(0.0, 1.0);
+    let srgb = if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
+/// Converts 10-bit ST.2084 PQ code value (0..1023) to linear scRGB units (`1.0 == 80 nits`).
+fn pq10_to_scrgb_linear(code10: u32) -> f32 {
+    let v = (code10 as f32) / 1023.0;
+    if v <= 0.0 {
+        return 0.0;
+    }
+    const M1: f32 = 2610.0 / 16384.0;
+    const M2: f32 = (2523.0 / 4096.0) * 128.0;
+    const C1: f32 = 3424.0 / 4096.0;
+    const C2: f32 = (2413.0 / 4096.0) * 32.0;
+    const C3: f32 = (2392.0 / 4096.0) * 32.0;
+    let vp = v.powf(1.0 / M2);
+    let num = (vp - C1).max(0.0);
+    let den = (C2 - C3 * vp).max(1e-6);
+    let nits = (num / den).powf(1.0 / M1) * 10_000.0;
+    nits / 80.0
+}
+
+/// Queries Windows' per-monitor HDR SDR white level multiplier (`1.0` = 80 nits SDR baseline).
+fn query_sdr_white_scale(device_name: &str) -> f32 {
+    use windows::Win32::Devices::Display::{
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+    };
+
+    unsafe {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count).0 != 0
+            || path_count == 0
+        {
+            return 1.0;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+        .0 != 0
+        {
+            return 1.0;
+        }
+        for path in &paths[..path_count as usize] {
+            let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            if DisplayConfigGetDeviceInfo(&mut src_name.header) != 0 {
+                continue;
+            }
+            if utf16_z(&src_name.viewGdiDeviceName).eq_ignore_ascii_case(device_name) {
+                let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                        size: std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+                        adapterId: path.targetInfo.adapterId,
+                        id: path.targetInfo.id,
+                    },
+                    SDRWhiteLevel: 1000,
+                };
+                if DisplayConfigGetDeviceInfo(&mut white.header) == 0 && white.SDRWhiteLevel >= 1000 {
+                    return (white.SDRWhiteLevel as f32 / 1000.0).clamp(1.0, 6.0);
+                }
+                break;
+            }
+        }
+    }
+    1.0
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PixelLayout {
+    Bgra8,
+    Rgba8,
+    Rgb10A2,
+    Rgba16F,
+}
+
+impl PixelLayout {
+    fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Bgra8 | Self::Rgba8 | Self::Rgb10A2 => 4,
+            Self::Rgba16F => 8,
+        }
+    }
+}
+
+fn convert_surface_rect_to_bgra(
+    src_base: &[u8],
+    pitch: usize,
+    tex_h: usize,
+    off_x: usize,
+    off_y: usize,
+    w: usize,
+    h: usize,
+    layout: PixelLayout,
+    sdr_white_scale: f32,
+) -> Option<Vec<u8>> {
+    let bpp = layout.bytes_per_pixel();
+    let src_row_bytes = w.checked_mul(bpp)?;
+    let start_col_bytes = off_x.checked_mul(bpp)?;
+    if start_col_bytes.checked_add(src_row_bytes)? > pitch || off_y.checked_add(h)? > tex_h {
+        return None;
+    }
+    let needed_src = (off_y + h - 1)
+        .checked_mul(pitch)?
+        .checked_add(start_col_bytes + src_row_bytes)?;
+    if needed_src > src_base.len() {
+        return None;
+    }
+
+    let out_row_bytes = w.checked_mul(4)?;
+    let mut bgra = vec![0u8; out_row_bytes.checked_mul(h)?];
+    for row in 0..h {
+        let src_start = (off_y + row) * pitch + start_col_bytes;
+        let src_row = &src_base[src_start..src_start + src_row_bytes];
+        let dst_row = &mut bgra[row * out_row_bytes..(row + 1) * out_row_bytes];
+        match layout {
+            PixelLayout::Bgra8 => dst_row.copy_from_slice(src_row),
+            PixelLayout::Rgba8 => {
+                for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+            }
+            PixelLayout::Rgb10A2 => {
+                let is_hdr = sdr_white_scale > 1.05;
+                for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                    let px = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                    let r10 = px & 0x3FF;
+                    let g10 = (px >> 10) & 0x3FF;
+                    let b10 = (px >> 20) & 0x3FF;
+                    if is_hdr {
+                        d[0] = scrgb_linear_to_srgb_u8(pq10_to_scrgb_linear(b10), sdr_white_scale);
+                        d[1] = scrgb_linear_to_srgb_u8(pq10_to_scrgb_linear(g10), sdr_white_scale);
+                        d[2] = scrgb_linear_to_srgb_u8(pq10_to_scrgb_linear(r10), sdr_white_scale);
+                    } else {
+                        d[0] = ((b10 * 255 + 511) / 1023) as u8;
+                        d[1] = ((g10 * 255 + 511) / 1023) as u8;
+                        d[2] = ((r10 * 255 + 511) / 1023) as u8;
+                    }
+                    d[3] = 255;
+                }
+            }
+            PixelLayout::Rgba16F => {
+                for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(8)) {
+                    let r = f16_to_f32(u16::from_le_bytes([s[0], s[1]]));
+                    let g = f16_to_f32(u16::from_le_bytes([s[2], s[3]]));
+                    let b = f16_to_f32(u16::from_le_bytes([s[4], s[5]]));
+                    d[0] = scrgb_linear_to_srgb_u8(b, sdr_white_scale);
+                    d[1] = scrgb_linear_to_srgb_u8(g, sdr_white_scale);
+                    d[2] = scrgb_linear_to_srgb_u8(r, sdr_white_scale);
+                    d[3] = 255;
+                }
+            }
+        }
+    }
+    Some(bgra)
+}
+
+fn utf16_z(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+/// Captures `(x, y, w, h)` using per-output DXGI Desktop Duplication on each output's own adapter
+/// (supports hybrid dGPU+iGPU multi-monitor layouts and HDR formats), with per-output GDI fallback.
+fn try_capture_rect_dxgi(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    ctx: &ShotContext,
+) -> Option<ImageBgra> {
     use windows::core::Interface;
-    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
         D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
         D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_MODE_ROTATION_IDENTITY, DXGI_SAMPLE_DESC,
+    };
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
-        IDXGIResource, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+        CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
+        IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource, DXGI_ADAPTER_FLAG_SOFTWARE,
+        DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+        DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT,
+        DXGI_OUTDUPL_FRAME_INFO,
     };
 
     struct FrameGuard<'a>(&'a IDXGIOutputDuplication);
@@ -274,148 +952,640 @@ fn try_capture_rect_dxgi(x: i32, y: i32, w: i32, h: i32) -> Option<ImageBgra> {
         }
     }
 
-    unsafe {
-        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
-        let mut adapter_idx = 0u32;
-        while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
-            let mut output_idx = 0u32;
-            while let Ok(output) = adapter.EnumOutputs(output_idx) {
-                if let Ok(od) = output.GetDesc() {
-                    let r = od.DesktopCoordinates;
-                    if od.AttachedToDesktop.as_bool()
-                        && x >= r.left
-                        && y >= r.top
-                        && x + w <= r.right
-                        && y + h <= r.bottom
+    struct OutputOverlap {
+        adapter: IDXGIAdapter1,
+        adapter_idx: u32,
+        adapter_name: String,
+        output: IDXGIOutput,
+        output_idx: u32,
+        output_name: String,
+        monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+        mon_rect: (i32, i32, i32, i32),
+        tile: (i32, i32, i32, i32), // (tx, ty, tw, th) in virtual desktop coords
+    }
+
+    /// Captures a monitor tile using Windows.Graphics.Capture (`CreateFreeThreaded`).
+    /// Solves static/paused fullscreen frames (0 FPS), 4-session DXGI DDA exhaustion when
+    /// `replay.rs` `ddagrab` is active, Flip Model / MPO, rotated monitors, and native HDR->SDR.
+    unsafe fn capture_tile_wgc(
+        ov: &OutputOverlap,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        sdr_white_scale: f32,
+    ) -> Option<ImageBgra> {
+        use windows::Foundation::TypedEventHandler;
+        use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
+        use windows::Graphics::DirectX::DirectXPixelFormat;
+        use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+        use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+        use windows::Win32::System::WinRT::Direct3D11::{
+            CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+        };
+        use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+        use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+
+        let tag = format!(
+            "wgc[adapter={} '{}' out={} '{}']",
+            ov.adapter_idx, ov.adapter_name, ov.output_idx, ov.output_name
+        );
+
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+
+        let dxgi_device: IDXGIDevice = device.cast().ok()?;
+        let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device).ok()?;
+        let d3d_device: IDirect3DDevice = inspectable.cast().ok()?;
+
+        let interop =
+            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().ok()?;
+        let item: GraphicsCaptureItem = match interop.CreateForMonitor(ov.monitor) {
+            Ok(i) => i,
+            Err(e) => {
+                dlog!("{tag} CreateForMonitor failed hr=0x{:08X}", e.code().0 as u32);
+                return None;
+            }
+        };
+        let size = item.Size().ok()?;
+        if size.Width <= 0 || size.Height <= 0 {
+            return None;
+        }
+
+        let pool = match Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &d3d_device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            1,
+            size,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                dlog!("{tag} CreateFreeThreaded failed hr=0x{:08X}", e.code().0 as u32);
+                return None;
+            }
+        };
+
+        let ev = CreateEventW(null(), 1, 0, null());
+        if ev.is_null() {
+            let _ = pool.Close();
+            return None;
+        }
+        let ev_raw = ev as usize;
+        let token = pool.FrameArrived(&TypedEventHandler::<
+            Direct3D11CaptureFramePool,
+            windows::core::IInspectable,
+        >::new(move |_, _| {
+            SetEvent(ev_raw as HANDLE);
+            Ok(())
+        }));
+        if token.is_err() {
+            let _ = CloseHandle(ev);
+            let _ = pool.Close();
+            return None;
+        }
+
+        let session = match pool.CreateCaptureSession(&item) {
+            Ok(s) => s,
+            Err(e) => {
+                dlog!("{tag} CreateCaptureSession failed hr=0x{:08X}", e.code().0 as u32);
+                let _ = CloseHandle(ev);
+                let _ = pool.Close();
+                return None;
+            }
+        };
+        let _ = session.SetIsBorderRequired(false);
+        let _ = session.SetIsCursorCaptureEnabled(false);
+
+        if let Err(e) = session.StartCapture() {
+            dlog!("{tag} StartCapture failed hr=0x{:08X}", e.code().0 as u32);
+            let _ = session.Close();
+            let _ = pool.Close();
+            let _ = CloseHandle(ev);
+            return None;
+        }
+
+        let wait_rc = WaitForSingleObject(ev, 450);
+        let frame_res = if wait_rc == WAIT_OBJECT_0 {
+            pool.TryGetNextFrame().ok()
+        } else {
+            dlog!("{tag} FrameArrived timeout (wait_rc={wait_rc})");
+            None
+        };
+
+        let result = frame_res.and_then(|frame| {
+            let surface = frame.Surface().ok()?;
+            let access: IDirect3DDxgiInterfaceAccess = surface.cast().ok()?;
+            let tex: ID3D11Texture2D = access.GetInterface().ok()?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            tex.GetDesc(&mut desc);
+
+            let layout = if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
+                PixelLayout::Bgra8
+            } else if desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM {
+                PixelLayout::Rgba8
+            } else if desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM {
+                PixelLayout::Rgb10A2
+            } else if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                PixelLayout::Rgba16F
+            } else {
+                return None;
+            };
+
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: desc.Width,
+                Height: desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging: Option<ID3D11Texture2D> = None;
+            device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                .ok()?;
+            let staging = staging?;
+            context.CopyResource(&staging, &tex);
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .ok()?;
+            let _map_guard = MapGuard(context, &staging);
+
+            let (tx, ty, tw, th) = ov.tile;
+            let off_x = (tx - ov.mon_rect.0) as usize;
+            let off_y = (ty - ov.mon_rect.1) as usize;
+            let uw = tw as usize;
+            let uh = th as usize;
+            let pitch = mapped.RowPitch as usize;
+            let total_bytes = pitch.checked_mul(desc.Height as usize)?;
+            let src = std::slice::from_raw_parts(mapped.pData as *const u8, total_bytes);
+            let bgra = convert_surface_rect_to_bgra(
+                src,
+                pitch,
+                desc.Height as usize,
+                off_x,
+                off_y,
+                uw,
+                uh,
+                layout,
+                sdr_white_scale,
+            )?;
+            let _ = frame.Close();
+            dlog!(
+                "{tag} captured {}x{} ({layout:?}) tile=({tx},{ty},{tw}x{th})",
+                desc.Width,
+                desc.Height
+            );
+            Some(ImageBgra {
+                width: tw as u32,
+                height: th as u32,
+                bgra,
+            })
+        });
+
+        let _ = session.Close();
+        let _ = pool.Close();
+        let _ = CloseHandle(ev);
+        result
+    }
+
+    unsafe fn create_duplicator(
+        output: &IDXGIOutput,
+        device: &ID3D11Device,
+        tag: &str,
+    ) -> Option<IDXGIOutputDuplication> {
+        let supported = [
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+        ];
+        if let Ok(output5) = output.cast::<IDXGIOutput5>() {
+            match output5.DuplicateOutput1(device, 0, &supported) {
+                Ok(dupl) => {
+                    debug_log(&format!("{tag} DuplicateOutput1 ok"));
+                    return Some(dupl);
+                }
+                Err(e) => {
+                    let hr = e.code().0 as u32;
+                    let note = if e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE {
+                        "NOT_CURRENTLY_AVAILABLE(dda_limit_or_ddagrab)"
+                    } else if e.code() == E_ACCESSDENIED || e.code() == DXGI_ERROR_ACCESS_DENIED {
+                        "ACCESS_DENIED(uac_or_secure_desktop)"
+                    } else if e.code() == DXGI_ERROR_SESSION_DISCONNECTED {
+                        "SESSION_DISCONNECTED"
+                    } else if e.code() == DXGI_ERROR_UNSUPPORTED {
+                        "UNSUPPORTED"
+                    } else {
+                        "err"
+                    };
+                    debug_log(&format!(
+                        "{tag} DuplicateOutput1 failed hr=0x{hr:08X} ({note}), trying DuplicateOutput"
+                    ));
+                    // No point retrying DuplicateOutput if access denied or DDA slots exhausted.
+                    if e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+                        || e.code() == E_ACCESSDENIED
+                        || e.code() == DXGI_ERROR_ACCESS_DENIED
+                        || e.code() == DXGI_ERROR_SESSION_DISCONNECTED
                     {
-                        let dxgi_adapter: IDXGIAdapter = adapter.cast().ok()?;
-                        let output1: IDXGIOutput1 = output.cast().ok()?;
-                        let mut device: Option<ID3D11Device> = None;
-                        let mut context: Option<ID3D11DeviceContext> = None;
-                        D3D11CreateDevice(
-                            &dxgi_adapter,
-                            D3D_DRIVER_TYPE_UNKNOWN,
-                            HMODULE::default(),
-                            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                            None,
-                            D3D11_SDK_VERSION,
-                            Some(&mut device),
-                            None,
-                            Some(&mut context),
-                        )
-                        .ok()?;
-                        let device = device?;
-                        let context = context?;
-                        let dupl = output1.DuplicateOutput(&device).ok()?;
-
-                        for timeout_ms in [10u32, 25u32] {
-                            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-                            let mut res: Option<IDXGIResource> = None;
-                            match dupl.AcquireNextFrame(timeout_ms, &mut info, &mut res) {
-                                Ok(()) => {
-                                    let _frame_guard = FrameGuard(&dupl);
-                                    if info.AccumulatedFrames == 0 {
-                                        continue;
-                                    }
-                                    let tex: ID3D11Texture2D = res?.cast().ok()?;
-                                    let mut desc = D3D11_TEXTURE2D_DESC::default();
-                                    tex.GetDesc(&mut desc);
-                                    if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
-                                        return None;
-                                    }
-                                    let staging_desc = D3D11_TEXTURE2D_DESC {
-                                        Width: desc.Width,
-                                        Height: desc.Height,
-                                        MipLevels: 1,
-                                        ArraySize: 1,
-                                        Format: desc.Format,
-                                        SampleDesc: DXGI_SAMPLE_DESC {
-                                            Count: 1,
-                                            Quality: 0,
-                                        },
-                                        Usage: D3D11_USAGE_STAGING,
-                                        BindFlags: 0,
-                                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                                        MiscFlags: 0,
-                                    };
-                                    let mut staging: Option<ID3D11Texture2D> = None;
-                                    device
-                                        .CreateTexture2D(&staging_desc, None, Some(&mut staging))
-                                        .ok()?;
-                                    let staging = staging?;
-                                    context.CopyResource(&staging, &tex);
-
-                                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                                    context
-                                        .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                                        .ok()?;
-                                    let _map_guard = MapGuard(&context, &staging);
-
-                                    let off_x = (x - r.left) as usize;
-                                    let off_y = (y - r.top) as usize;
-                                    let uw = w as usize;
-                                    let uh = h as usize;
-                                    let pitch = mapped.RowPitch as usize;
-                                    let row_bytes = uw * 4;
-                                    if off_x * 4 + row_bytes > pitch
-                                        || off_y + uh > desc.Height as usize
-                                    {
-                                        return None;
-                                    }
-
-                                    let mut bgra = vec![0u8; row_bytes * uh];
-                                    let src_base = mapped.pData as *const u8;
-                                    for row in 0..uh {
-                                        let src = std::slice::from_raw_parts(
-                                            src_base.add((off_y + row) * pitch + off_x * 4),
-                                            row_bytes,
-                                        );
-                                        bgra[row * row_bytes..(row + 1) * row_bytes]
-                                            .copy_from_slice(src);
-                                    }
-
-                                    return Some(ImageBgra {
-                                        width: w as u32,
-                                        height: h as u32,
-                                        bgra,
-                                    });
-                                }
-                                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return None,
-                                Err(_) => return None,
-                            }
-                        }
                         return None;
                     }
                 }
-                output_idx += 1;
             }
-            adapter_idx += 1;
+        }
+        let output1: IDXGIOutput1 = match output.cast() {
+            Ok(o) => o,
+            Err(e) => {
+                debug_log(&format!(
+                    "{tag} cast IDXGIOutput1 failed hr=0x{:08X}",
+                    e.code().0 as u32
+                ));
+                return None;
+            }
+        };
+        match output1.DuplicateOutput(device) {
+            Ok(dupl) => {
+                debug_log(&format!("{tag} DuplicateOutput ok"));
+                Some(dupl)
+            }
+            Err(e) => {
+                debug_log(&format!(
+                    "{tag} DuplicateOutput failed hr=0x{:08X}",
+                    e.code().0 as u32
+                ));
+                None
+            }
+        }
+    }
+
+    unsafe fn capture_tile_dxgi(ov: &OutputOverlap, replay_running: bool) -> Option<ImageBgra> {
+        let tag = format!(
+            "dxgi[adapter={} '{}' out={} '{}' replay={replay_running}]",
+            ov.adapter_idx, ov.adapter_name, ov.output_idx, ov.output_name
+        );
+        let dxgi_adapter: IDXGIAdapter = ov.adapter.cast().ok()?;
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        if let Err(e) = D3D11CreateDevice(
+            &dxgi_adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        ) {
+            debug_log(&format!(
+                "{tag} D3D11CreateDevice failed hr=0x{:08X}",
+                e.code().0 as u32
+            ));
+            return None;
+        }
+        let device = device?;
+        let context = context?;
+
+        let (tx, ty, tw, th) = ov.tile;
+        let off_x = (tx - ov.mon_rect.0) as usize;
+        let off_y = (ty - ov.mon_rect.1) as usize;
+        let uw = tw as usize;
+        let uh = th as usize;
+        let sdr_white_scale = query_sdr_white_scale(&ov.output_name);
+
+        // Primary #1: Windows.Graphics.Capture (instant on static screens, Flip Model, MPO,
+        // rotated displays, native HDR->SDR, and immune to 4-session DXGI DDA limits).
+        if let Some(img) = capture_tile_wgc(ov, &device, &context, sdr_white_scale) {
+            return Some(img);
+        }
+
+        // Fallback #2: DXGI Desktop Duplication (helps on legacy Exclusive Fullscreen).
+        for session in 0..2 {
+            let Some(dupl) = create_duplicator(&ov.output, &device, &tag) else {
+                return None;
+            };
+            let dupl_desc = dupl.GetDesc();
+            if dupl_desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
+                debug_log(&format!(
+                    "{tag} rotated output (rot={:?}), falling back to GDI",
+                    dupl_desc.Rotation
+                ));
+                return None;
+            }
+
+            let deadline = Instant::now() + Duration::from_millis(120);
+            let mut recreate = false;
+            let mut skipped_no_present = 0u32;
+            let mut wait_timeouts = 0u32;
+            for attempt in 0..64u32 {
+                let rem_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u32;
+                let timeout_ms = if attempt == 0 {
+                    25
+                } else if rem_ms == 0 {
+                    break;
+                } else {
+                    rem_ms.min(40)
+                };
+
+                let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+                let mut res: Option<IDXGIResource> = None;
+                match dupl.AcquireNextFrame(timeout_ms, &mut info, &mut res) {
+                    Ok(()) => {
+                        let _frame_guard = FrameGuard(&dupl);
+                        // LastPresentTime == 0 means no desktop image update (cursor/metadata-only
+                        // or uninitialized initial frame); release and keep waiting for a real present.
+                        if info.LastPresentTime == 0 || info.AccumulatedFrames == 0 {
+                            skipped_no_present += 1;
+                            continue;
+                        }
+                        dlog!(
+                            "{tag} AcquireNextFrame[s={session},a={attempt}] ok last_present={} accum={} protected={} skipped_empty={skipped_no_present} timeouts={wait_timeouts}",
+                            info.LastPresentTime,
+                            info.AccumulatedFrames,
+                            info.ProtectedContentMaskedOut.as_bool()
+                        );
+                        let tex: ID3D11Texture2D = match res.and_then(|r| r.cast().ok()) {
+                            Some(t) => t,
+                            None => {
+                                debug_log(&format!("{tag} cast ID3D11Texture2D failed"));
+                                return None;
+                            }
+                        };
+                        let mut desc = D3D11_TEXTURE2D_DESC::default();
+                        tex.GetDesc(&mut desc);
+                        let layout = if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
+                            PixelLayout::Bgra8
+                        } else if desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM {
+                            PixelLayout::Rgba8
+                        } else if desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM {
+                            PixelLayout::Rgb10A2
+                        } else if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                            PixelLayout::Rgba16F
+                        } else {
+                            debug_log(&format!(
+                                "{tag} unsupported texture format={:?} ({}x{})",
+                                desc.Format, desc.Width, desc.Height
+                            ));
+                            return None;
+                        };
+                        debug_log(&format!(
+                            "{tag} texture {}x{} format={:?} ({layout:?})",
+                            desc.Width, desc.Height, desc.Format
+                        ));
+
+                        let staging_desc = D3D11_TEXTURE2D_DESC {
+                            Width: desc.Width,
+                            Height: desc.Height,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: desc.Format,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Usage: D3D11_USAGE_STAGING,
+                            BindFlags: 0,
+                            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                            MiscFlags: 0,
+                        };
+                        let mut staging: Option<ID3D11Texture2D> = None;
+                        if let Err(e) =
+                            device.CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                        {
+                            debug_log(&format!(
+                                "{tag} CreateTexture2D staging failed hr=0x{:08X}",
+                                e.code().0 as u32
+                            ));
+                            return None;
+                        }
+                        let staging = staging?;
+                        context.CopyResource(&staging, &tex);
+
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        if let Err(e) =
+                            context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        {
+                            debug_log(&format!(
+                                "{tag} Map staging failed hr=0x{:08X}",
+                                e.code().0 as u32
+                            ));
+                            return None;
+                        }
+                        let _map_guard = MapGuard(&context, &staging);
+
+                        let pitch = mapped.RowPitch as usize;
+                        let total_src = pitch.checked_mul(desc.Height as usize)?;
+                        let src_slice =
+                            std::slice::from_raw_parts(mapped.pData as *const u8, total_src);
+                        let bgra = convert_surface_rect_to_bgra(
+                            src_slice,
+                            pitch,
+                            desc.Height as usize,
+                            off_x,
+                            off_y,
+                            uw,
+                            uh,
+                            layout,
+                            sdr_white_scale,
+                        )?;
+                        return Some(ImageBgra {
+                            width: tw as u32,
+                            height: th as u32,
+                            bgra,
+                        });
+                    }
+                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                        wait_timeouts += 1;
+                        dlog!(
+                            "{tag} AcquireNextFrame[s={session},a={attempt}] WAIT_TIMEOUT({timeout_ms}ms) hr=0x{:08X}",
+                            e.code().0 as u32
+                        );
+                        continue;
+                    }
+                    Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                        dlog!(
+                            "{tag} AcquireNextFrame[s={session},a={attempt}] ACCESS_LOST hr=0x{:08X}, recreating",
+                            e.code().0 as u32
+                        );
+                        recreate = true;
+                        break;
+                    }
+                    Err(e) => {
+                        dlog!(
+                            "{tag} AcquireNextFrame[s={session},a={attempt}] failed hr=0x{:08X}",
+                            e.code().0 as u32
+                        );
+                        return None;
+                    }
+                }
+            }
+            if !recreate {
+                if skipped_no_present > 0 || wait_timeouts > 0 {
+                    dlog!(
+                        "{tag} no presented frame within budget (skipped_empty={skipped_no_present}, timeouts={wait_timeouts}), falling back to GDI"
+                    );
+                }
+                break;
+            }
         }
         None
     }
+
+    unsafe {
+        let factory = match CreateDXGIFactory1::<IDXGIFactory1>() {
+            Ok(f) => f,
+            Err(e) => {
+                debug_log(&format!(
+                    "dxgi CreateDXGIFactory1 failed hr=0x{:08X}",
+                    e.code().0 as u32
+                ));
+                return None;
+            }
+        };
+
+        let mut overlaps: Vec<OutputOverlap> = Vec::new();
+        let req_r = x + w;
+        let req_b = y + h;
+        let mut adapter_idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
+            if let Ok(ad) = adapter.GetDesc1() {
+                let is_sw = (ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
+                if !is_sw {
+                    let adapter_name = utf16_z(&ad.Description);
+                    let mut output_idx = 0u32;
+                    while let Ok(output) = adapter.EnumOutputs(output_idx) {
+                        if let Ok(od) = output.GetDesc() {
+                            if od.AttachedToDesktop.as_bool() {
+                                let r = od.DesktopCoordinates;
+                                let ix0 = x.max(r.left);
+                                let iy0 = y.max(r.top);
+                                let ix1 = req_r.min(r.right);
+                                let iy1 = req_b.min(r.bottom);
+                                if ix1 > ix0 && iy1 > iy0 {
+                                    overlaps.push(OutputOverlap {
+                                        adapter: adapter.clone(),
+                                        adapter_idx,
+                                        adapter_name: adapter_name.clone(),
+                                        output,
+                                        output_idx,
+                                        output_name: utf16_z(&od.DeviceName),
+                                        monitor: od.Monitor,
+                                        mon_rect: (r.left, r.top, r.right, r.bottom),
+                                        tile: (ix0, iy0, ix1 - ix0, iy1 - iy0),
+                                    });
+                                }
+                            }
+                        }
+                        output_idx += 1;
+                    }
+                }
+            }
+            adapter_idx += 1;
+        }
+
+        if overlaps.is_empty() {
+            debug_log(&format!("dxgi no overlapping outputs for rect=({x},{y},{w}x{h})"));
+            return None;
+        }
+
+        // Fast path: capture rect sits completely inside a single output.
+        if overlaps.len() == 1 && overlaps[0].tile == (x, y, w, h) {
+            return capture_tile_dxgi(&overlaps[0], ctx.replay_running);
+        }
+
+        // Multi-monitor composite path: capture each monitor tile via its own GPU adapter
+        // with per-monitor GDI fallback so static secondary screens never break dGPU fullscreen capture.
+        let uw = w as usize;
+        let uh = h as usize;
+        let mut canvas = vec![0u8; uw.checked_mul(uh)?.checked_mul(4)?];
+        for px in canvas.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let mut dxgi_tiles = 0usize;
+        let mut gdi_tiles = 0usize;
+        for ov in &overlaps {
+            let (tx, ty, tw, th) = ov.tile;
+            let tile_img = match capture_tile_dxgi(ov, ctx.replay_running) {
+                Some(img) => {
+                    dxgi_tiles += 1;
+                    img
+                }
+                None => match capture_rect_gdi(tx, ty, tw, th, "tile_fallback") {
+                    Ok(img) => {
+                        gdi_tiles += 1;
+                        img
+                    }
+                    Err(_) => return None,
+                },
+            };
+            let dst_x = (tx - x) as usize;
+            let dst_y = (ty - y) as usize;
+            let tile_row_bytes = (tile_img.width as usize) * 4;
+            let canvas_stride = uw * 4;
+            for row in 0..(tile_img.height as usize) {
+                let src_off = row * tile_row_bytes;
+                let dst_off = (dst_y + row) * canvas_stride + dst_x * 4;
+                canvas[dst_off..dst_off + tile_row_bytes]
+                    .copy_from_slice(&tile_img.bgra[src_off..src_off + tile_row_bytes]);
+            }
+        }
+        debug_log(&format!(
+            "dxgi composite rect=({x},{y},{w}x{h}) outputs={} dxgi_tiles={dxgi_tiles} gdi_tiles={gdi_tiles}",
+            overlaps.len()
+        ));
+        Some(ImageBgra {
+            width: w as u32,
+            height: h as u32,
+            bgra: canvas,
+        })
+    }
 }
 
-fn capture_rect_gdi(x: i32, y: i32, w: i32, h: i32) -> Result<ImageBgra, String> {
+fn capture_rect_gdi(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    reason: &str,
+) -> Result<ImageBgra, String> {
+    if w <= 0 || h <= 0 {
+        return Err("Empty capture area".to_string());
+    }
     unsafe {
         let screen_dc = GetDC(null_mut());
         if screen_dc.is_null() {
+            debug_log(&format!(
+                "gdi[{reason}] GetDC failed err={}",
+                GetLastError()
+            ));
             return Err("GetDC failed".to_string());
         }
         let mem_dc = CreateCompatibleDC(screen_dc);
         if mem_dc.is_null() {
+            let err = GetLastError();
             ReleaseDC(null_mut(), screen_dc);
+            debug_log(&format!("gdi[{reason}] CreateCompatibleDC failed err={err}"));
             return Err("CreateCompatibleDC failed".to_string());
         }
 
         let (bmp, bits) = create_topdown_dib(mem_dc, w, h);
         if bmp.is_null() || bits.is_null() {
+            let err = GetLastError();
             DeleteDC(mem_dc);
             ReleaseDC(null_mut(), screen_dc);
+            debug_log(&format!("gdi[{reason}] CreateDIBSection failed err={err}"));
             return Err("CreateDIBSection failed".to_string());
         }
 
         let old = SelectObject(mem_dc, bmp);
         let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY);
+        let err = if ok == 0 { GetLastError() } else { 0 };
         let len = (w as usize) * (h as usize) * 4;
         let bgra = if ok != 0 {
             std::slice::from_raw_parts(bits, len).to_vec()
@@ -428,6 +1598,10 @@ fn capture_rect_gdi(x: i32, y: i32, w: i32, h: i32) -> Result<ImageBgra, String>
         DeleteDC(mem_dc);
         ReleaseDC(null_mut(), screen_dc);
 
+        debug_log(&format!(
+            "gdi[{reason}] BitBlt(SRCCOPY) rect=({x},{y},{w}x{h}) ok={} err={err}",
+            ok != 0
+        ));
         if ok == 0 {
             return Err("BitBlt failed".to_string());
         }
@@ -516,36 +1690,67 @@ pub fn copy_png_file_to_clipboard(path: &Path) -> Result<(), String> {
 }
 
 fn copy_to_clipboard(img: &ImageBgra) -> Result<(), String> {
+    let expected = (img.width as usize)
+        .checked_mul(img.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .unwrap_or(0);
+    if img.width == 0 || img.height == 0 || img.bgra.len() != expected {
+        debug_log(&format!(
+            "clipboard aborted: invalid image {}x{} len={}",
+            img.width,
+            img.height,
+            img.bgra.len()
+        ));
+        return Err("Empty or invalid screenshot image".to_string());
+    }
     let dib = build_cf_dib(img);
     unsafe {
         let hmem = GlobalAlloc(GMEM_MOVEABLE, dib.len());
         if hmem.is_null() {
+            debug_log(&format!("clipboard GlobalAlloc failed err={}", GetLastError()));
             return Err("GlobalAlloc failed".to_string());
         }
         let dst = GlobalLock(hmem) as *mut u8;
         if dst.is_null() {
+            let err = GetLastError();
             GlobalFree(hmem);
+            debug_log(&format!("clipboard GlobalLock failed err={err}"));
             return Err("GlobalLock failed".to_string());
         }
         std::ptr::copy_nonoverlapping(dib.as_ptr(), dst, dib.len());
         GlobalUnlock(hmem);
 
         let mut opened = false;
-        for _ in 0..5 {
+        let mut attempts = 0u32;
+        let mut last_err = 0u32;
+        for i in 1..=10u32 {
+            attempts = i;
             if OpenClipboard(null_mut()) != 0 {
                 opened = true;
                 break;
             }
-            thread::sleep(Duration::from_millis(10));
+            last_err = GetLastError();
+            if i < 10 {
+                thread::sleep(Duration::from_millis(20));
+            }
         }
         if !opened {
             GlobalFree(hmem);
+            debug_log(&format!(
+                "clipboard OpenClipboard failed attempts={attempts} err={last_err}"
+            ));
             return Err("OpenClipboard failed (clipboard busy)".to_string());
         }
 
         EmptyClipboard();
         let res = SetClipboardData(CF_DIB, hmem);
+        let set_err = if res.is_null() { GetLastError() } else { 0 };
         CloseClipboard();
+        debug_log(&format!(
+            "clipboard OpenClipboard ok attempts={attempts} SetClipboardData(CF_DIB) ok={} err={set_err} bytes={}",
+            !res.is_null(),
+            dib.len()
+        ));
         if res.is_null() {
             GlobalFree(hmem);
             return Err("SetClipboardData failed".to_string());
@@ -555,6 +1760,13 @@ fn copy_to_clipboard(img: &ImageBgra) -> Result<(), String> {
 }
 
 pub fn encode_png_rgb(img: &ImageBgra) -> Result<Vec<u8>, String> {
+    let expected = (img.width as usize)
+        .checked_mul(img.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .unwrap_or(0);
+    if img.width == 0 || img.height == 0 || img.bgra.len() != expected {
+        return Err("Empty or invalid screenshot image".to_string());
+    }
     let mut rgb = Vec::with_capacity((img.width * img.height * 3) as usize);
     for px in img.bgra.chunks_exact(4) {
         rgb.push(px[2]); // R
@@ -578,7 +1790,10 @@ pub fn encode_png_rgb(img: &ImageBgra) -> Result<Vec<u8>, String> {
 }
 
 fn save_png(img: &ImageBgra, dir: &Path, prefix: &str) -> Result<SavedShot, String> {
-    fs::create_dir_all(dir).map_err(|e| format!("Create screenshots dir failed: {e}"))?;
+    if let Err(e) = fs::create_dir_all(dir) {
+        debug_log(&format!("png create_dir_all({}) failed: {e}", dir.display()));
+        return Err(format!("Create screenshots dir failed: {e}"));
+    }
     let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S");
     let mut path = dir.join(format!("{prefix}_{stamp}.png"));
     if path.exists() {
@@ -587,10 +1802,25 @@ fn save_png(img: &ImageBgra, dir: &Path, prefix: &str) -> Result<SavedShot, Stri
     }
 
     let png_bytes = encode_png_rgb(img)?;
-    let file = File::create(&path).map_err(|e| format!("Create PNG failed: {e}"))?;
+    let file = match File::create(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            debug_log(&format!("png create({}) failed: {e}", path.display()));
+            return Err(format!("Create PNG failed: {e}"));
+        }
+    };
     let mut writer = BufWriter::new(file);
-    std::io::Write::write_all(&mut writer, &png_bytes)
-        .map_err(|e| format!("Write PNG failed: {e}"))?;
+    if let Err(e) = std::io::Write::write_all(&mut writer, &png_bytes) {
+        debug_log(&format!("png write({}) failed: {e}", path.display()));
+        return Err(format!("Write PNG failed: {e}"));
+    }
+    debug_log(&format!(
+        "png saved path='{}' size={}x{} bytes={}",
+        path.display(),
+        img.width,
+        img.height,
+        png_bytes.len()
+    ));
 
     Ok(SavedShot {
         path: Some(path),
@@ -634,14 +1864,14 @@ pub fn exe_stem_for_hwnd(raw_hwnd: isize) -> Option<String> {
     }
 }
 
-fn foreground_process_name() -> String {
-    let stem = exe_stem_for_hwnd(foreground_hwnd())
-        .unwrap_or_else(|| "Screenshot".to_string())
+fn sanitize_prefix(raw: &str) -> String {
+    let stem = raw
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .take(32)
         .collect::<String>();
-    if stem.is_empty() {
+    if stem.is_empty() || stem.eq_ignore_ascii_case("none") || stem.eq_ignore_ascii_case("unknown")
+    {
         "Screenshot".to_string()
     } else {
         stem
@@ -780,9 +2010,73 @@ fn pt_in_rect(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
-fn run_region_overlay() -> Result<Option<ImageBgra>, String> {
+unsafe fn force_foreground_window(hwnd: HWND, log: &mut String) -> bool {
+    if SetForegroundWindow(hwnd) != 0 {
+        *log = "SetForegroundWindow=ok(direct)".to_string();
+        return true;
+    }
+    let fg = GetForegroundWindow();
+    let fg_tid = if !fg.is_null() {
+        GetWindowThreadProcessId(fg, null_mut())
+    } else {
+        0
+    };
+    let cur_tid = GetCurrentThreadId();
+    let mut attached = false;
+    if fg_tid != 0 && fg_tid != cur_tid {
+        attached = AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+    }
+    SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+    );
+    BringWindowToTop(hwnd);
+    let fg_ok = SetForegroundWindow(hwnd) != 0;
+    SetFocus(hwnd);
+    if attached {
+        AttachThreadInput(cur_tid, fg_tid, 0);
+    }
+    *log = format!(
+        "SetForegroundWindow=retry(attached={attached},ok={fg_ok},actual_fg=0x{:X})",
+        GetForegroundWindow() as usize
+    );
+    fg_ok
+}
+
+fn fg_covers_cursor_monitor(fg: &ForegroundInfo) -> bool {
+    let Some((fl, ft, fr, fb)) = fg.dwm_bounds.or(fg.window_rect) else {
+        return false;
+    };
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) == 0 {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        let mw = (m.right - m.left).max(1) as i64;
+        let mh = (m.bottom - m.top).max(1) as i64;
+        let ow = (fr.min(m.right) - fl.max(m.left)).max(0) as i64;
+        let oh = (fb.min(m.bottom) - ft.max(m.top)).max(0) as i64;
+        ow * oh * 10 >= mw * mh * 7
+    }
+}
+
+fn run_region_overlay(fg: &ForegroundInfo, ctx: &ShotContext) -> Result<Option<ImageBgra>, String> {
+    // Capture strictly BEFORE creating or activating the overlay window so fullscreen apps never minimize first.
     let (vx, vy, vw, vh) = virtual_desktop_rect();
-    let frozen = capture_rect(vx, vy, vw, vh)?;
+    let frozen = capture_rect(vx, vy, vw, vh, ctx)?;
+    if OVERLAY_CANCEL_REQUESTED.load(Ordering::Acquire) {
+        return Ok(None);
+    }
 
     unsafe {
         let screen_dc = GetDC(null_mut());
@@ -908,7 +2202,7 @@ fn run_region_overlay() -> Result<Option<ImageBgra>, String> {
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             cls_name.as_ptr(),
             cls_name.as_ptr(),
-            WS_POPUP | WS_VISIBLE,
+            WS_POPUP,
             vx,
             vy,
             vw,
@@ -919,17 +2213,81 @@ fn run_region_overlay() -> Result<Option<ImageBgra>, String> {
             state_ptr as *const _,
         );
         if hwnd.is_null() {
+            debug_log(&format!(
+                "overlay CreateWindowExW failed err={}",
+                GetLastError()
+            ));
             return Err("CreateWindowExW for region overlay failed".to_string());
         }
+        OVERLAY_HWND.store(hwnd as isize, Ordering::Release);
+        if OVERLAY_CANCEL_REQUESTED.load(Ordering::Acquire) {
+            DestroyWindow(hwnd);
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            return Ok(None);
+        }
 
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
+        let pos_ok = SetWindowPos(hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_SHOWWINDOW) != 0;
+        let pos_err = if pos_ok { 0 } else { GetLastError() };
+        BringWindowToTop(hwnd);
+        UpdateWindow(hwnd);
+
+        let mut focus_note = String::new();
+        let fg_ok = force_foreground_window(hwnd, &mut focus_note);
+        let actual_fg = GetForegroundWindow();
+        // Flush any stale Escape press latch before arming the elevated-window polling fallback.
+        let _ = GetAsyncKeyState(VK_ESCAPE as i32);
+        let esc_hk_ok = RegisterHotKey(hwnd, OVERLAY_ESC_HK_ID, 0, VK_ESCAPE as u32) != 0;
+        SetTimer(hwnd, OVERLAY_ESC_TIMER_ID, 30, None);
+
+        debug_log(&format!(
+            "overlay shown hwnd=0x{:X} rect=({vx},{vy},{vw}x{vh}) SetWindowPos={pos_ok}(err={pos_err}) {focus_note} esc_hk={esc_hk_ok}",
+            hwnd as usize
+        ));
+
+        // If an elevated Always-on-Top window covers the active monitor and UIPI blocks our overlay
+        // from rising above it, fail cleanly with a clear hint instead of hanging invisibly underneath.
+        if fg.is_elevated == Some(true)
+            && fg.is_topmost
+            && !fg_ok
+            && actual_fg != hwnd
+            && fg_covers_cursor_monitor(fg)
+        {
+            debug_log(&format!(
+                "overlay aborted: UIPI blocked above elevated topmost window '{}'",
+                fg.exe
+            ));
+            DestroyWindow(hwnd);
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            return Err(format!(
+                "{} ({}) — {}",
+                ctx.lang.pick(
+                    "Оверлей области заблокирован Windows UIPI поверх admin-окна",
+                    "Region overlay blocked by Windows UIPI over elevated window",
+                ),
+                fg.exe,
+                ctx.lang.pick(
+                    "используй PrintScreen или Alt+PrintScreen",
+                    "use PrintScreen or Alt+PrintScreen",
+                ),
+            ));
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+
+        // Restore focus cleanly back to the fullscreen/foreground app after closing selection overlay.
+        mono_core::win::restore_foreground_hwnd(fg.hwnd, hwnd as isize);
 
         let mut cropped = state
             .result_rect
@@ -1231,7 +2589,7 @@ unsafe extern "system" fn overlay_wndproc(
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             let mut client_pt = pt;
-            windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut client_pt);
+            ScreenToClient(hwnd, &mut client_pt);
             let cur = if !st.dragging && pt_in_rect(&st.toolbar_rect, client_pt.x, client_pt.y) {
                 st.cursor_arrow
             } else {
@@ -1365,22 +2723,16 @@ unsafe extern "system" fn overlay_wndproc(
             }
             0
         }
-        WM_RBUTTONDOWN => {
-            st.dragging = false;
-            ReleaseCapture();
-            st.result_rect = None;
-            DestroyWindow(hwnd);
+        WM_RBUTTONDOWN | WM_CANCEL_OVERLAY => {
+            cancel_overlay(hwnd, st);
             0
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam as u16;
             let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
             if vk == VK_ESCAPE {
-                st.dragging = false;
-                ReleaseCapture();
-                st.result_rect = None;
-                DestroyWindow(hwnd);
-            } else if !st.dragging {
+                cancel_overlay(hwnd, st);
+            } else if msg == WM_KEYDOWN && !st.dragging {
                 match vk {
                     0x31 => {
                         st.tool = AnnotTool::Select;
@@ -1498,12 +2850,35 @@ unsafe extern "system" fn overlay_wndproc(
             EndPaint(hwnd, &ps);
             0
         }
+        WM_HOTKEY => {
+            if wparam as i32 == OVERLAY_ESC_HK_ID {
+                cancel_overlay(hwnd, st);
+            }
+            0
+        }
+        WM_TIMER => {
+            if wparam == OVERLAY_ESC_TIMER_ID
+                && (GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8001) != 0
+            {
+                cancel_overlay(hwnd, st);
+            }
+            0
+        }
         WM_DESTROY => {
+            KillTimer(hwnd, OVERLAY_ESC_TIMER_ID);
+            UnregisterHotKey(hwnd, OVERLAY_ESC_HK_ID);
             PostQuitMessage(0);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+unsafe fn cancel_overlay(hwnd: HWND, st: &mut OverlayState) {
+    st.dragging = false;
+    ReleaseCapture();
+    st.result_rect = None;
+    DestroyWindow(hwnd);
 }
 
 #[cfg(test)]
@@ -1532,5 +2907,83 @@ mod tests {
 
         let png_data = encode_png_rgb(&cropped).unwrap();
         assert_eq!(&png_data[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn dxgi_pixel_format_conversions_cover_sdr_10bit_and_hdr() {
+        // R8G8B8A8 -> BGRA8
+        let rgba8 = [200u8, 100, 50, 128];
+        let out = convert_surface_rect_to_bgra(&rgba8, 4, 1, 0, 0, 1, 1, PixelLayout::Rgba8, 1.0)
+            .unwrap();
+        assert_eq!(out, vec![50, 100, 200, 255]);
+
+        // R10G10B10A2 (SDR): R=1023, G=512, B=0
+        let px10: u32 = 1023 | (512 << 10) | (0 << 20) | (3 << 30);
+        let out10 = convert_surface_rect_to_bgra(
+            &px10.to_le_bytes(),
+            4,
+            1,
+            0,
+            0,
+            1,
+            1,
+            PixelLayout::Rgb10A2,
+            1.0,
+        )
+        .unwrap();
+        assert_eq!(out10, vec![0, 128, 255, 255]);
+
+        // R16G16B16A16_FLOAT: R=1.0 (0x3C00), G=0.0 (0x0000), B=2.0 HDR (0x4000 -> soft highlight rolloff, not blown-out 255 clip on HDR scale=2.0)
+        let mut hdr = Vec::new();
+        for h in [0x3C00u16, 0x0000u16, 0x4000u16, 0x3C00u16] {
+            hdr.extend_from_slice(&h.to_le_bytes());
+        }
+        let out_hdr_sdr =
+            convert_surface_rect_to_bgra(&hdr, 8, 1, 0, 0, 1, 1, PixelLayout::Rgba16F, 1.0)
+                .unwrap();
+        assert_eq!(out_hdr_sdr[1], 0);
+        assert_eq!(out_hdr_sdr[2], 255);
+        assert!(out_hdr_sdr[0] >= 245);
+
+        let out_hdr_scaled =
+            convert_surface_rect_to_bgra(&hdr, 8, 1, 0, 0, 1, 1, PixelLayout::Rgba16F, 2.0)
+                .unwrap();
+        // With SDR white at 2.0 (160 nits), B=2.0 maps to exact SDR white (255), R=1.0 maps to mid-high gray (~188)
+        assert_eq!(out_hdr_scaled[0], 255);
+        assert!(out_hdr_scaled[2] > 160 && out_hdr_scaled[2] < 220);
+
+        // Negative / NaN f16 clamp safely to 0 without panic
+        assert_eq!(scrgb_linear_to_srgb_u8(f16_to_f32(0xBC00), 1.0), 0); // -1.0
+        assert_eq!(scrgb_linear_to_srgb_u8(f16_to_f32(0x7E00), 1.0), 0); // NaN
+    }
+
+    #[test]
+    fn window_bounds_clipping_rejects_empty_and_clips_overhang() {
+        assert_eq!(
+            clip_window_bounds((-7, -7, 1927, 1087), (0, 0, 1920, 1080)),
+            Some((0, 0, 1920, 1080))
+        );
+        assert_eq!(clip_window_bounds((2000, 0, 2500, 500), (0, 0, 1920, 1080)), None);
+        assert_eq!(clip_window_bounds((100, 100, 100, 200), (0, 0, 1920, 1080)), None);
+    }
+
+    #[test]
+    fn live_capture_virtual_desktop_returns_valid_non_empty_frame() {
+        let (vx, vy, vw, vh) = virtual_desktop_rect();
+        assert!(vw > 0 && vh > 0, "expected non-empty virtual desktop");
+        let ctx = ShotContext {
+            hotkey: "test".to_string(),
+            mechanism: "unit_test",
+            replay_running: false,
+            lang: Lang::En,
+        };
+        let img = capture_rect(vx, vy, vw, vh, &ctx).expect("virtual desktop capture");
+        assert_eq!(img.width, vw as u32);
+        assert_eq!(img.height, vh as u32);
+        assert_eq!(img.bgra.len(), (vw as usize) * (vh as usize) * 4);
+        assert!(
+            img.bgra.chunks_exact(4).any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0),
+            "captured frame should not be completely black"
+        );
     }
 }

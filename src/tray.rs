@@ -6,21 +6,25 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 use mono_core::win::{get_system_dpi, to_wide, wake_hidden_hwnd};
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
-    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD,
+    KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_MENU, VK_NONAME, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NOSOUND,
@@ -29,13 +33,13 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, SetWindowsHookExW, TrackPopupMenu,
-    TranslateMessage, UnhookWindowsHookEx, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO,
-    KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_NCCREATE, WM_RBUTTONUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+    GetMessageW, GetWindowLongPtrW, PeekMessageW, PostMessageW, PostQuitMessage,
+    PostThreadMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, SetWindowsHookExW,
+    TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, CREATESTRUCTW, GWLP_USERDATA, HICON,
+    ICONINFO, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+    PM_NOREMOVE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WH_KEYBOARD_LL, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_NCCREATE, WM_QUIT,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
 };
 
 use crate::config::{AppConfig, HotkeySpec};
@@ -48,6 +52,7 @@ const WM_RELOAD_HOTKEYS: u32 = WM_APP + 3;
 const WM_UPDATE_ICON: u32 = WM_APP + 4;
 const WM_SUSPEND_HOTKEYS: u32 = WM_APP + 5;
 const WM_SYNC_TRAY: u32 = WM_APP + 6;
+const WM_LL_HOTKEY: u32 = WM_APP + 7;
 
 fn should_hide_tray() -> bool {
     if std::env::args().any(|a| a == "--no-tray") {
@@ -74,15 +79,81 @@ const HK_REGION: i32 = 2;
 const HK_MONITOR: i32 = 3;
 const HK_WINDOW: i32 = 4;
 
+/// Slots filled ONLY for hotkeys where `RegisterHotKey` failed (e.g. Snipping Tool owns Win+Shift+S).
 static HOOK_SPECS: [AtomicU64; 4] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
 ];
+static HOOK_ACTIVE_COUNT: AtomicU32 = AtomicU32::new(0);
+static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static HOOK_PAUSED: AtomicBool = AtomicBool::new(false);
 static HOOK_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_FIRED_VK: AtomicU32 = AtomicU32::new(0);
+static SWALLOWED_VK: AtomicU32 = AtomicU32::new(0);
+static LAST_FIRED_MS: AtomicU64 = AtomicU64::new(0);
+static HOOK_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// Injects a benign dummy key tap (`VK_NONAME`) so releasing `Win` after a swallowed
+/// `Win+Shift+S` chord never triggers the Windows Start Menu over fullscreen games.
+unsafe fn mask_win_key_release() {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_NONAME,
+                    wScan: 0,
+                    dwFlags: 0,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_NONAME,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ];
+    SendInput(
+        inputs.len() as u32,
+        inputs.as_ptr(),
+        std::mem::size_of::<INPUT>() as i32,
+    );
+}
+
+fn hook_now_ms() -> u64 {
+    HOOK_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+fn is_modifier_vk(vk: u32) -> bool {
+    matches!(
+        vk as u16,
+        VK_SHIFT
+            | VK_LSHIFT
+            | VK_RSHIFT
+            | VK_CONTROL
+            | VK_LCONTROL
+            | VK_RCONTROL
+            | VK_MENU
+            | VK_LMENU
+            | VK_RMENU
+            | VK_LWIN
+            | VK_RWIN
+    )
+}
 
 fn pack_hotkey_spec(s: HotkeySpec) -> u64 {
     if !s.is_enabled() {
@@ -96,12 +167,19 @@ fn pack_hotkey_spec(s: HotkeySpec) -> u64 {
         | (1u64 << 36)
 }
 
+/// Dedicated ultra-lightweight WH_KEYBOARD_LL callback (never runs on the tray thread,
+/// so Windows LowLevelHooksTimeout can never silently uninstall it).
 unsafe extern "system" fn ll_keyboard_proc(
     code: i32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code < 0 {
+    let overlay_active = screenshot::is_region_overlay_active();
+    if code < 0
+        || (!overlay_active
+            && HOOK_ACTIVE_COUNT.load(Ordering::Acquire) == 0
+            && SWALLOWED_VK.load(Ordering::Relaxed) == 0)
+    {
         return CallNextHookEx(null_mut(), code, wparam, lparam);
     }
     let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
@@ -109,59 +187,109 @@ unsafe extern "system" fn ll_keyboard_proc(
     let vk = kb.vkCode;
 
     if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-        if LAST_FIRED_VK.load(Ordering::Relaxed) == vk {
+        if LAST_FIRED_VK.load(Ordering::Relaxed) == vk || is_modifier_vk(vk) {
             LAST_FIRED_VK.store(0, Ordering::Relaxed);
+        }
+        if SWALLOWED_VK.compare_exchange(vk, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            // Swallow matching keyup so fullscreen games don't see an orphan keyup.
+            return 1;
         }
         return CallNextHookEx(null_mut(), code, wparam, lparam);
     }
 
-    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && !HOOK_PAUSED.load(Ordering::Relaxed) {
-        let is_mod = matches!(
-            vk as u16,
-            VK_SHIFT
-                | VK_LSHIFT
-                | VK_RSHIFT
-                | VK_CONTROL
-                | VK_LCONTROL
-                | VK_RCONTROL
-                | VK_MENU
-                | VK_LMENU
-                | VK_RMENU
-                | VK_LWIN
-                | VK_RWIN
-        );
-        if !is_mod {
-            let down = |k: u16| (GetAsyncKeyState(k as i32) as u16 & 0x8000) != 0;
-            let ctrl = down(VK_CONTROL) || down(VK_LCONTROL) || down(VK_RCONTROL);
-            let alt = down(VK_MENU)
-                || down(VK_LMENU)
-                || down(VK_RMENU)
-                || (kb.flags & LLKHF_ALTDOWN) != 0;
-            let shift = down(VK_SHIFT) || down(VK_LSHIFT) || down(VK_RSHIFT);
-            let win = down(VK_LWIN) || down(VK_RWIN);
-            let candidate = (vk as u64)
-                | ((ctrl as u64) << 32)
-                | ((alt as u64) << 33)
-                | ((shift as u64) << 34)
-                | ((win as u64) << 35)
-                | (1u64 << 36);
+    // Intercept Escape immediately whenever the region screenshot overlay is active:
+    // works even without focus or with held modifiers, and swallows Esc so games/F11 don't react.
+    if overlay_active {
+        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+            && vk == VK_ESCAPE as u32
+            && screenshot::cancel_region_overlay()
+        {
+            SWALLOWED_VK.store(vk, Ordering::Relaxed);
+            return 1;
+        }
+        if HOOK_ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
+            return CallNextHookEx(null_mut(), code, wparam, lparam);
+        }
+    }
 
-            for (idx, slot) in HOOK_SPECS.iter().enumerate() {
-                if slot.load(Ordering::Relaxed) == candidate {
-                    if LAST_FIRED_VK.load(Ordering::Relaxed) != vk {
-                        LAST_FIRED_VK.store(vk, Ordering::Relaxed);
-                        let hwnd = HOOK_TRAY_HWND.load(Ordering::Acquire) as HWND;
-                        if !hwnd.is_null() {
-                            PostMessageW(hwnd, WM_HOTKEY, (idx + 1) as WPARAM, 0);
-                        }
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+        && !HOOK_PAUSED.load(Ordering::Relaxed)
+        && !is_modifier_vk(vk)
+    {
+        let down = |k: u16| (GetAsyncKeyState(k as i32) as u16 & 0x8000) != 0;
+        let ctrl = down(VK_CONTROL) || down(VK_LCONTROL) || down(VK_RCONTROL);
+        let alt = down(VK_MENU)
+            || down(VK_LMENU)
+            || down(VK_RMENU)
+            || (kb.flags & LLKHF_ALTDOWN) != 0;
+        let shift = down(VK_SHIFT) || down(VK_LSHIFT) || down(VK_RSHIFT);
+        let win = down(VK_LWIN) || down(VK_RWIN);
+        let candidate = (vk as u64)
+            | ((ctrl as u64) << 32)
+            | ((alt as u64) << 33)
+            | ((shift as u64) << 34)
+            | ((win as u64) << 35)
+            | (1u64 << 36);
+
+        for (idx, slot) in HOOK_SPECS.iter().enumerate() {
+            if slot.load(Ordering::Relaxed) == candidate {
+                let now = hook_now_ms();
+                let prev_vk = LAST_FIRED_VK.load(Ordering::Relaxed);
+                let prev_ms = LAST_FIRED_MS.load(Ordering::Relaxed);
+                if prev_vk != vk || now.saturating_sub(prev_ms) >= 600 {
+                    LAST_FIRED_VK.store(vk, Ordering::Relaxed);
+                    LAST_FIRED_MS.store(now, Ordering::Relaxed);
+                    if win {
+                        mask_win_key_release();
                     }
-                    break;
+                    let hwnd = HOOK_TRAY_HWND.load(Ordering::Acquire) as HWND;
+                    if !hwnd.is_null() {
+                        PostMessageW(hwnd, WM_LL_HOTKEY, (idx + 1) as WPARAM, 0);
+                    }
                 }
+                SWALLOWED_VK.store(vk, Ordering::Relaxed);
+                // Consume fallback keydown so Snipping Tool does not race monocap.
+                return 1;
             }
         }
     }
 
     CallNextHookEx(null_mut(), code, wparam, lparam)
+}
+
+fn spawn_ll_keyboard_hook() -> (u32, bool, JoinHandle<()>) {
+    let (tx, rx) = mpsc::sync_channel::<(u32, bool)>(1);
+    let handle = thread::spawn(move || unsafe {
+        let _ = HOOK_EPOCH.get_or_init(Instant::now);
+        let tid = GetCurrentThreadId();
+        let mut msg: MSG = std::mem::zeroed();
+        // Force creation of this thread's Win32 message queue before reporting tid.
+        PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+
+        let ll_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), null_mut(), 0);
+        let ok = !ll_hook.is_null();
+        HOOK_INSTALLED.store(ok, Ordering::Release);
+        if ok {
+            screenshot::debug_log(&format!("ll_hook installed ok on dedicated tid={tid}"));
+        } else {
+            screenshot::debug_log(&format!(
+                "ll_hook SetWindowsHookExW failed tid={tid} err={}",
+                GetLastError()
+            ));
+        }
+        let _ = tx.send((tid, ok));
+
+        if ok {
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            UnhookWindowsHookEx(ll_hook);
+            HOOK_INSTALLED.store(false, Ordering::Release);
+        }
+    });
+    let (tid, ok) = rx.recv().unwrap_or((0, false));
+    (tid, ok, handle)
 }
 
 const CMD_OPEN_UI: usize = 100;
@@ -507,6 +635,7 @@ impl AppCore {
         if let Err(e) = next.save() {
             self.notify(next.lang.pick("Ошибка сохранения настроек", "Failed to save settings"), e);
         }
+        screenshot::set_debug_logging_config(next.debug_screenshots);
 
         if prev.lang != next.lang {
             self.post_update_tray_icon();
@@ -552,8 +681,9 @@ impl AppCore {
             });
 
         let core = self.clone();
-        let res = if let Ok(r) = self.replay.lock() {
-            r.save_async(clips_dir, move |done| match done {
+        // Use try_lock so WM_HOTKEY on the tray thread never stalls behind ReplayEngine::stop().
+        let res = match self.replay.try_lock() {
+            Ok(r) => r.save_async(clips_dir, move |done| match done {
                 Ok((path, secs, bytes)) => {
                     if play_sound {
                         crate::audio::play_save_chime(chime_vol);
@@ -587,9 +717,8 @@ impl AppCore {
                     );
                 }
                 Err(e) => core.notify(lang.pick("Ошибка сохранения отката", "Replay save failed"), e),
-            })
-        } else {
-            Err(lang.pick("Буфер недоступен", "Buffer unavailable").into())
+            }),
+            Err(_) => Err(lang.pick("Буфер занят — повтори через секунду", "Buffer busy — retry in a moment").into()),
         };
 
         if let Err(e) = res {
@@ -598,11 +727,46 @@ impl AppCore {
     }
 
     pub fn trigger_shot(self: &Arc<Self>, mode: ShotMode, hide_ui_first: bool) {
-        let (dir, save_png) = self
+        self.trigger_shot_via(mode, hide_ui_first, "UI");
+    }
+
+    pub fn trigger_shot_via(
+        self: &Arc<Self>,
+        mode: ShotMode,
+        hide_ui_first: bool,
+        mechanism: &'static str,
+    ) {
+        let (dir, save_png, hotkey, lang) = self
             .config
             .lock()
-            .map(|c| (c.screenshots_path(), c.save_png))
-            .unwrap_or_else(|_| (crate::config::default_screenshots_dir(), true));
+            .map(|c| {
+                let hk = match mode {
+                    ShotMode::Region => c.hk_region.label(),
+                    ShotMode::Monitor => c.hk_monitor.label(),
+                    ShotMode::Window => c.hk_window.label(),
+                };
+                (c.screenshots_path(), c.save_png, hk, c.lang)
+            })
+            .unwrap_or_else(|_| {
+                (
+                    crate::config::default_screenshots_dir(),
+                    true,
+                    String::new(),
+                    crate::i18n::Lang::default(),
+                )
+            });
+        // Non-blocking lock so hotkey dispatch on the tray thread never stalls behind ReplayEngine::stop().
+        let replay_running = self
+            .replay
+            .try_lock()
+            .map(|r| r.is_running())
+            .unwrap_or(false);
+        let shot_ctx = screenshot::ShotContext {
+            hotkey,
+            mechanism,
+            replay_running,
+            lang,
+        };
 
         let core = self.clone();
         let run = move || {
@@ -636,11 +800,13 @@ impl AppCore {
                 ),
             };
             match mode {
-                ShotMode::Region => screenshot::capture_region_async(dir, save_png, on_done),
+                ShotMode::Region => screenshot::capture_region_async(dir, save_png, shot_ctx, on_done),
                 ShotMode::Monitor => {
-                    screenshot::capture_active_monitor_async(dir, save_png, on_done)
+                    screenshot::capture_active_monitor_async(dir, save_png, shot_ctx, on_done)
                 }
-                ShotMode::Window => screenshot::capture_active_window_async(dir, save_png, on_done),
+                ShotMode::Window => {
+                    screenshot::capture_active_window_async(dir, save_png, shot_ctx, on_done)
+                }
             }
         };
 
@@ -776,9 +942,21 @@ pub fn spawn_tray_and_hotkeys(core: Arc<AppCore>) -> JoinHandle<()> {
         }
 
         HOOK_TRAY_HWND.store(hwnd as isize, Ordering::Release);
-        register_all_hotkeys(hwnd, &core);
-
-        let ll_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), null_mut(), 0);
+        let (ll_tid, ll_ok, ll_thread) = spawn_ll_keyboard_hook();
+        let busy = register_all_hotkeys(hwnd, &core);
+        if !busy.is_empty() && !ll_ok {
+            core.notify(
+                l.pick("Заняты хоткеи", "Busy hotkeys"),
+                format!(
+                    "{} ({})",
+                    busy.join(", "),
+                    l.pick(
+                        "не удалось зарегистрировать и установить хук — переназначь в Настройках",
+                        "registration & hook fallback failed — rebind in Settings",
+                    )
+                ),
+            );
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -786,11 +964,12 @@ pub fn spawn_tray_and_hotkeys(core: Arc<AppCore>) -> JoinHandle<()> {
             DispatchMessageW(&msg);
         }
 
-        if !ll_hook.is_null() {
-            UnhookWindowsHookEx(ll_hook);
-        }
         HOOK_TRAY_HWND.store(0, Ordering::Release);
         unregister_all_hotkeys(hwnd);
+        if ll_tid != 0 && ll_ok {
+            PostThreadMessageW(ll_tid, WM_QUIT, 0, 0);
+        }
+        let _ = ll_thread.join();
         if st.tray_shown {
             remove_tray_icon(hwnd);
             st.tray_shown = false;
@@ -799,26 +978,60 @@ pub fn spawn_tray_and_hotkeys(core: Arc<AppCore>) -> JoinHandle<()> {
     })
 }
 
-unsafe fn register_all_hotkeys(_hwnd: HWND, core: &AppCore) -> Vec<String> {
+unsafe fn register_all_hotkeys(hwnd: HWND, core: &AppCore) -> Vec<String> {
+    unregister_all_hotkeys(hwnd);
     let cfg = core
         .config
         .lock()
         .map(|c| c.clone())
         .unwrap_or_default();
-    let specs = [cfg.hk_replay, cfg.hk_region, cfg.hk_monitor, cfg.hk_window];
-    for (slot, spec) in HOOK_SPECS.iter().zip(specs) {
-        slot.store(pack_hotkey_spec(spec), Ordering::Relaxed);
+    let specs = [
+        (0usize, HK_REPLAY, "Replay", cfg.hk_replay),
+        (1usize, HK_REGION, "Region", cfg.hk_region),
+        (2usize, HK_MONITOR, "Monitor", cfg.hk_monitor),
+        (3usize, HK_WINDOW, "Window", cfg.hk_window),
+    ];
+    let mut busy = Vec::new();
+    let mut active_hooks = 0u32;
+    for (idx, id, name, spec) in specs {
+        if !spec.is_enabled() {
+            continue;
+        }
+        // Prefer RegisterHotKey: works across UIPI even over elevated windows (e.g. Task Manager).
+        if RegisterHotKey(hwnd, id, spec.win32_mods(), spec.vk) != 0 {
+            HOOK_SPECS[idx].store(0, Ordering::Relaxed);
+            screenshot::debug_log(&format!(
+                "hotkey[{name}] '{}' registered via RegisterHotKey",
+                spec.label()
+            ));
+        } else {
+            let err = GetLastError();
+            HOOK_SPECS[idx].store(pack_hotkey_spec(spec), Ordering::Relaxed);
+            active_hooks += 1;
+            busy.push(spec.label());
+            screenshot::debug_log(&format!(
+                "hotkey[{name}] '{}' RegisterHotKey failed err={err} -> WH_KEYBOARD_LL fallback (ll_installed={})",
+                spec.label(),
+                HOOK_INSTALLED.load(Ordering::Acquire)
+            ));
+        }
     }
+    HOOK_ACTIVE_COUNT.store(active_hooks, Ordering::Release);
     if let Ok(mut g) = core.busy_hotkeys.lock() {
-        g.clear();
+        *g = busy.clone();
     }
-    Vec::new()
+    busy
 }
 
-unsafe fn unregister_all_hotkeys(_hwnd: HWND) {
+unsafe fn unregister_all_hotkeys(hwnd: HWND) {
+    for id in [HK_REPLAY, HK_REGION, HK_MONITOR, HK_WINDOW] {
+        UnregisterHotKey(hwnd, id);
+    }
+    HOOK_ACTIVE_COUNT.store(0, Ordering::Release);
     for slot in &HOOK_SPECS {
         slot.store(0, Ordering::Relaxed);
     }
+    LAST_FIRED_VK.store(0, Ordering::Relaxed);
 }
 
 unsafe extern "system" fn tray_wndproc(
@@ -840,15 +1053,20 @@ unsafe extern "system" fn tray_wndproc(
     let st = &mut *st_ptr;
 
     match msg {
-        WM_HOTKEY => {
+        WM_HOTKEY | WM_LL_HOTKEY => {
             if st.core.hotkeys_paused.load(Ordering::Relaxed) {
                 return 0;
             }
+            let via = if msg == WM_HOTKEY {
+                "RegisterHotKey"
+            } else {
+                "WH_KEYBOARD_LL"
+            };
             match wparam as i32 {
                 HK_REPLAY => st.core.trigger_save_replay(),
-                HK_REGION => st.core.trigger_shot(ShotMode::Region, false),
-                HK_MONITOR => st.core.trigger_shot(ShotMode::Monitor, false),
-                HK_WINDOW => st.core.trigger_shot(ShotMode::Window, false),
+                HK_REGION => st.core.trigger_shot_via(ShotMode::Region, false, via),
+                HK_MONITOR => st.core.trigger_shot_via(ShotMode::Monitor, false, via),
+                HK_WINDOW => st.core.trigger_shot_via(ShotMode::Window, false, via),
                 _ => {}
             }
             0
@@ -867,9 +1085,9 @@ unsafe extern "system" fn tray_wndproc(
                 CMD_OPEN_UI => st.core.push_ui(UiEvent::ShowWindow),
                 CMD_SAVE_REPLAY => st.core.trigger_save_replay(),
                 CMD_TOGGLE_REPLAY => st.core.toggle_replay(),
-                CMD_SHOT_REGION => st.core.trigger_shot(ShotMode::Region, false),
-                CMD_SHOT_MONITOR => st.core.trigger_shot(ShotMode::Monitor, false),
-                CMD_SHOT_WINDOW => st.core.trigger_shot(ShotMode::Window, false),
+                CMD_SHOT_REGION => st.core.trigger_shot_via(ShotMode::Region, false, "TrayMenu"),
+                CMD_SHOT_MONITOR => st.core.trigger_shot_via(ShotMode::Monitor, false, "TrayMenu"),
+                CMD_SHOT_WINDOW => st.core.trigger_shot_via(ShotMode::Window, false, "TrayMenu"),
                 CMD_OPEN_CLIPS => {
                     if let Ok(c) = st.core.config.lock() {
                         open_path(&c.clips_path());
@@ -891,9 +1109,16 @@ unsafe extern "system" fn tray_wndproc(
             }
             let busy = register_all_hotkeys(hwnd, &st.core);
             if !busy.is_empty() {
+                let note = if HOOK_INSTALLED.load(Ordering::Acquire) {
+                    st.core.lang().pick(
+                        "Заняты системой (хук-фоллбэк, не работает поверх admin-окон)",
+                        "Busy in Windows (hook fallback, blocked over elevated windows)",
+                    )
+                } else {
+                    st.core.lang().pick("Хоткей занят", "Hotkey busy")
+                };
                 st.core.push_ui(UiEvent::Toast(format!(
-                    "{}: {}",
-                    st.core.lang().pick("Хоткей занят", "Hotkey busy"),
+                    "{note}: {}",
                     busy.join(", ")
                 )));
             }

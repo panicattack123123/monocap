@@ -36,6 +36,7 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let start_minimized = args.iter().any(|a| a == "--minimized");
     let force_en = args.iter().any(|a| a == "--lang-en");
+    let debug_screenshots_cli = args.iter().any(|a| a == "--debug-screenshots");
     let screenshot_path = args
         .windows(2)
         .find(|w| w[0] == "--screenshot")
@@ -60,6 +61,7 @@ fn main() -> eframe::Result<()> {
     if screenshot_path.is_some() {
         cfg.replay_enabled = false;
     }
+    screenshot::init_debug_logging(debug_screenshots_cli, cfg.debug_screenshots);
     let core = AppCore::new(cfg, !start_minimized);
 
     let icon = Arc::new(egui::IconData {
@@ -76,6 +78,7 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([500.0, 440.0])
             .with_decorations(false)
             .with_transparent(false)
+            .with_active(!start_minimized)
             .with_visible(false),
         ..Default::default()
     };

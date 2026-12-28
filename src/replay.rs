@@ -12,11 +12,12 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
+use mono_core::win::{query_fullscreen_state, WinEventFullscreenWatcher};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -35,6 +36,7 @@ pub const MAX_BUFFER_BYTES: usize = 2048 * 1024 * 1024; // 2048 MB cap
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayParams {
+    pub eco_fullscreen_only: bool,
     pub buffer_secs: u32,
     pub cqp: u8,
     pub fps: u32,
@@ -50,6 +52,7 @@ pub struct ReplayParams {
 impl From<&AppConfig> for ReplayParams {
     fn from(c: &AppConfig) -> Self {
         Self {
+            eco_fullscreen_only: c.replay_eco_fullscreen_only,
             buffer_secs: c.buffer_secs,
             cqp: c.cqp,
             fps: c.fps,
@@ -590,6 +593,7 @@ impl Drop for ProcessJob {
 #[derive(Clone)]
 pub struct ReplayStatus {
     pub running: bool,
+    pub standby: bool,
     pub saving: bool,
     pub privacy_paused: bool,
     pub seconds: usize,
@@ -599,26 +603,95 @@ pub struct ReplayStatus {
     pub last_error: Option<String>,
 }
 
+struct AudioCapturePair {
+    sys: Option<AudioRingCapture>,
+    mic: Option<AudioRingCapture>,
+    active: bool,
+}
+
+impl AudioCapturePair {
+    fn empty() -> Self {
+        Self {
+            sys: None,
+            mic: None,
+            active: false,
+        }
+    }
+
+    fn start_fresh(&mut self, params: &ReplayParams) {
+        self.clear();
+        let audio_secs = (params.buffer_secs as u64).saturating_add(15);
+        self.sys = Some(AudioRingCapture::start(
+            CaptureKind::Loopback,
+            params.audio_out_id.clone(),
+            1.0,
+            audio_secs,
+        ));
+        self.mic = if params.record_mic {
+            let mic_gain = (params.mic_gain_pct as f32 / 100.0).clamp(0.25, 3.0);
+            Some(AudioRingCapture::start(
+                CaptureKind::Microphone,
+                params.audio_mic_id.clone(),
+                mic_gain,
+                audio_secs,
+            ))
+        } else {
+            None
+        };
+        self.active = true;
+    }
+
+    fn pause_keep_ring(&mut self) {
+        if let Some(ref mut a) = self.sys {
+            a.stop_capture_keep_ring();
+        }
+        if let Some(ref mut m) = self.mic {
+            m.stop_capture_keep_ring();
+        }
+        self.active = false;
+    }
+
+    fn clear(&mut self) {
+        if let Some(a) = self.sys.take() {
+            a.stop();
+        }
+        if let Some(m) = self.mic.take() {
+            m.stop();
+        }
+        self.active = false;
+    }
+}
+
+fn notify_wake(wake: &(Mutex<u64>, Condvar)) {
+    if let Ok(mut g) = wake.0.lock() {
+        *g = g.wrapping_add(1);
+        wake.1.notify_all();
+    }
+}
+
 pub struct ReplayEngine {
     ffmpeg: Option<PathBuf>,
     params: ReplayParams,
     ring: Arc<Mutex<Mp4RingBuffer>>,
+    eco_fullscreen_only: Arc<AtomicBool>,
+    standby: Arc<AtomicBool>,
     privacy_target: Arc<Mutex<String>>,
     privacy_paused: Arc<AtomicBool>,
     encoder_label: Arc<Mutex<String>>,
     last_error: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
     saving: Arc<AtomicBool>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
     active_child: Arc<Mutex<Option<Child>>>,
     job: Arc<Option<ProcessJob>>,
     supervisor: Option<JoinHandle<()>>,
-    sys_audio: Option<AudioRingCapture>,
-    mic_audio: Option<AudioRingCapture>,
+    audio: Arc<Mutex<AudioCapturePair>>,
 }
 
 impl ReplayEngine {
     pub fn new(params: ReplayParams) -> Self {
         let max_frags = params.max_fragments();
+        let eco_fullscreen_only = Arc::new(AtomicBool::new(params.eco_fullscreen_only));
         let privacy_target = Arc::new(Mutex::new(params.privacy_target_exe.clone()));
         let hw = probe_hardware();
         let mut ring = Mp4RingBuffer::new(max_frags, MAX_BUFFER_BYTES);
@@ -627,17 +700,19 @@ impl ReplayEngine {
             ffmpeg: find_ffmpeg(),
             params,
             ring: Arc::new(Mutex::new(ring)),
+            eco_fullscreen_only,
+            standby: Arc::new(AtomicBool::new(false)),
             privacy_target,
             privacy_paused: Arc::new(AtomicBool::new(false)),
             encoder_label: Arc::new(Mutex::new(hw.encoder.short_label().to_string())),
             last_error: Arc::new(Mutex::new(None)),
             stop: Arc::new(AtomicBool::new(true)),
             saving: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new((Mutex::new(0), Condvar::new())),
             active_child: Arc::new(Mutex::new(None)),
             job: Arc::new(ProcessJob::new()),
             supervisor: None,
-            sys_audio: None,
-            mic_audio: None,
+            audio: Arc::new(Mutex::new(AudioCapturePair::empty())),
         }
     }
 
@@ -662,8 +737,10 @@ impl ReplayEngine {
             .lock()
             .map(|s| s.clone())
             .unwrap_or_else(|_| "HEVC".to_string());
+        let running = self.is_running();
         ReplayStatus {
-            running: self.is_running(),
+            running,
+            standby: running && self.standby.load(Ordering::Relaxed),
             saving: self.saving.load(Ordering::Relaxed),
             privacy_paused: self.privacy_paused.load(Ordering::Relaxed),
             seconds: seconds.min(self.params.buffer_secs as usize),
@@ -688,6 +765,8 @@ impl ReplayEngine {
             || self.params.mic_gain_pct != next.mic_gain_pct;
 
         self.params = next;
+        self.eco_fullscreen_only
+            .store(self.params.eco_fullscreen_only, Ordering::Relaxed);
         if let Ok(mut pt) = self.privacy_target.lock() {
             *pt = self.params.privacy_target_exe.clone();
         }
@@ -698,38 +777,43 @@ impl ReplayEngine {
             r.set_max_fragments(self.params.max_fragments());
             r.set_fps(self.params.fps);
         }
+        notify_wake(&self.wake);
 
         let audio_secs = (self.params.buffer_secs as u64).saturating_add(15);
         if was_running && !video_changed {
-            if let Some(ref sa) = self.sys_audio {
-                sa.set_max_secs(audio_secs);
-            }
-            if let Some(ref ma) = self.mic_audio {
-                ma.set_max_secs(audio_secs);
-            }
-            if sys_changed {
-                if let Some(old) = self.sys_audio.take() {
-                    old.stop();
-                }
-                self.sys_audio = Some(AudioRingCapture::start(
-                    CaptureKind::Loopback,
-                    self.params.audio_out_id.clone(),
-                    1.0,
-                    audio_secs,
-                ));
-            }
-            if mic_changed {
-                if let Some(old) = self.mic_audio.take() {
-                    old.stop();
-                }
-                if self.params.record_mic {
-                    let mic_gain = (self.params.mic_gain_pct as f32 / 100.0).clamp(0.25, 3.0);
-                    self.mic_audio = Some(AudioRingCapture::start(
-                        CaptureKind::Microphone,
-                        self.params.audio_mic_id.clone(),
-                        mic_gain,
-                        audio_secs,
-                    ));
+            if let Ok(mut ap) = self.audio.lock() {
+                if ap.active {
+                    if let Some(ref sa) = ap.sys {
+                        sa.set_max_secs(audio_secs);
+                    }
+                    if let Some(ref ma) = ap.mic {
+                        ma.set_max_secs(audio_secs);
+                    }
+                    if sys_changed {
+                        if let Some(old) = ap.sys.take() {
+                            old.stop();
+                        }
+                        ap.sys = Some(AudioRingCapture::start(
+                            CaptureKind::Loopback,
+                            self.params.audio_out_id.clone(),
+                            1.0,
+                            audio_secs,
+                        ));
+                    }
+                    if mic_changed {
+                        if let Some(old) = ap.mic.take() {
+                            old.stop();
+                        }
+                        if self.params.record_mic {
+                            let mic_gain = (self.params.mic_gain_pct as f32 / 100.0).clamp(0.25, 3.0);
+                            ap.mic = Some(AudioRingCapture::start(
+                                CaptureKind::Microphone,
+                                self.params.audio_mic_id.clone(),
+                                mic_gain,
+                                audio_secs,
+                            ));
+                        }
+                    }
                 }
             }
         } else if was_running && video_changed {
@@ -748,6 +832,7 @@ impl ReplayEngine {
         })?;
 
         self.stop.store(false, Ordering::Relaxed);
+        self.standby.store(false, Ordering::Relaxed);
         if let Ok(mut e) = self.last_error.lock() {
             *e = None;
         }
@@ -756,33 +841,18 @@ impl ReplayEngine {
             r.set_fps(self.params.fps);
         }
 
-        let audio_secs = (self.params.buffer_secs as u64).saturating_add(15);
-        self.sys_audio = Some(AudioRingCapture::start(
-            CaptureKind::Loopback,
-            self.params.audio_out_id.clone(),
-            1.0,
-            audio_secs,
-        ));
-        self.mic_audio = if self.params.record_mic {
-            let mic_gain = (self.params.mic_gain_pct as f32 / 100.0).clamp(0.25, 3.0);
-            Some(AudioRingCapture::start(
-                CaptureKind::Microphone,
-                self.params.audio_mic_id.clone(),
-                mic_gain,
-                audio_secs,
-            ))
-        } else {
-            None
-        };
-
         let ring = self.ring.clone();
+        let eco_fullscreen_only = self.eco_fullscreen_only.clone();
+        let standby = self.standby.clone();
         let privacy_target = self.privacy_target.clone();
         let privacy_paused = self.privacy_paused.clone();
         let encoder_label = self.encoder_label.clone();
         let last_error = self.last_error.clone();
         let stop = self.stop.clone();
+        let wake = self.wake.clone();
         let active_child = self.active_child.clone();
         let job = self.job.clone();
+        let audio = self.audio.clone();
         let params = self.params.clone();
 
         self.supervisor = Some(thread::spawn(move || {
@@ -790,13 +860,17 @@ impl ReplayEngine {
                 ffmpeg,
                 params,
                 ring,
+                eco_fullscreen_only,
+                standby,
                 privacy_target,
                 privacy_paused,
                 encoder_label,
                 last_error,
                 stop,
+                wake,
                 active_child,
                 job,
+                audio,
             );
         }));
         Ok(())
@@ -804,7 +878,9 @@ impl ReplayEngine {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.standby.store(false, Ordering::Relaxed);
         self.privacy_paused.store(false, Ordering::Relaxed);
+        notify_wake(&self.wake);
         if let Ok(mut guard) = self.active_child.lock() {
             if let Some(child) = guard.as_mut() {
                 let _ = child.kill();
@@ -813,11 +889,8 @@ impl ReplayEngine {
         if let Some(j) = self.supervisor.take() {
             let _ = j.join();
         }
-        if let Some(a) = self.sys_audio.take() {
-            a.stop();
-        }
-        if let Some(m) = self.mic_audio.take() {
-            m.stop();
+        if let Ok(mut ap) = self.audio.lock() {
+            ap.clear();
         }
         if let Ok(mut r) = self.ring.lock() {
             r.clear();
@@ -847,24 +920,31 @@ impl ReplayEngine {
         let Some((segments, frag_count)) = self.ring.lock().ok().and_then(|r| r.snapshot_timed())
         else {
             self.saving.store(false, Ordering::SeqCst);
-            return Err("Буфер пуст (подожди ~2 сек)".to_string());
+            return Err(if self.standby.load(Ordering::Relaxed) {
+                "Эко-режим: ожидание игры / fullscreen (буфер пуст)".to_string()
+            } else {
+                "Буфер пуст (подожди ~2 сек)".to_string()
+            });
         };
 
-        let mux_items: Vec<(TimedSegment, Vec<f32>, Option<Vec<f32>>)> = segments
-            .into_iter()
-            .map(|seg| {
-                let sys_pcm = self
-                    .sys_audio
-                    .as_ref()
-                    .map(|a| a.snapshot_window(seg.start_at, seg.end_at))
-                    .unwrap_or_default();
-                let mic_pcm = self
-                    .mic_audio
-                    .as_ref()
-                    .map(|m| m.snapshot_window(seg.start_at, seg.end_at));
-                (seg, sys_pcm, mic_pcm)
-            })
-            .collect();
+        let mux_items: Vec<(TimedSegment, Vec<f32>, Option<Vec<f32>>)> = {
+            let ap = self.audio.lock().ok();
+            segments
+                .into_iter()
+                .map(|seg| {
+                    let sys_pcm = ap
+                        .as_ref()
+                        .and_then(|a| a.sys.as_ref())
+                        .map(|a| a.snapshot_window(seg.start_at, seg.end_at))
+                        .unwrap_or_default();
+                    let mic_pcm = ap
+                        .as_ref()
+                        .and_then(|a| a.mic.as_ref())
+                        .map(|m| m.snapshot_window(seg.start_at, seg.end_at));
+                    (seg, sys_pcm, mic_pcm)
+                })
+                .collect()
+        };
 
         let duration_secs = (frag_count * FRAGMENT_SECS).min(self.params.buffer_secs as usize);
         let saving_flag = self.saving.clone();
@@ -937,25 +1017,101 @@ impl PrivacyCache {
     }
 }
 
+const ECO_ALTTAB_GRACE: Duration = Duration::from_secs(15);
+
+fn should_record_now(
+    eco_fullscreen_only: bool,
+    privacy_target: &Arc<Mutex<String>>,
+    privacy_cache: &mut PrivacyCache,
+) -> bool {
+    let has_target = privacy_target
+        .lock()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if has_target {
+        return !privacy_cache.is_paused(privacy_target);
+    }
+    if eco_fullscreen_only {
+        return query_fullscreen_state(0).is_fullscreen();
+    }
+    true
+}
+
+fn wait_standby_event(stop: &AtomicBool, wake: &(Mutex<u64>, Condvar), timeout: Duration) {
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(guard) = wake.0.lock() {
+        let _ = wake.1.wait_timeout(guard, timeout);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn supervisor_loop(
     ffmpeg: PathBuf,
     params: ReplayParams,
     ring: Arc<Mutex<Mp4RingBuffer>>,
+    eco_fullscreen_only: Arc<AtomicBool>,
+    standby_flag: Arc<AtomicBool>,
     privacy_target: Arc<Mutex<String>>,
     privacy_paused_flag: Arc<AtomicBool>,
     encoder_label: Arc<Mutex<String>>,
     last_error: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
     active_child: Arc<Mutex<Option<Child>>>,
     job: Arc<Option<ProcessJob>>,
+    audio: Arc<Mutex<AudioCapturePair>>,
 ) {
     let mut force_hwdownload = false;
     let mut force_x264 = false;
     let mut quick_failures: u32 = 0;
     let mut transient_streak: u32 = 0;
+    let mut was_in_standby = false;
+    let mut privacy_cache = PrivacyCache::new();
+
+    // Event-driven WinEvent watcher wakes eco standby in <1ms on foreground changes
+    // (only installed while in standby; strictly 0% idle CPU).
+    let wake_evt = wake.clone();
+    let fs_watcher = WinEventFullscreenWatcher::spawn(0, false, move |_is_fs| {
+        notify_wake(&wake_evt);
+    });
 
     while !stop.load(Ordering::Relaxed) {
+        // Eco / target-game gate: keep ffmpeg and WASAPI completely stopped on desktop (0% GPU/CPU).
+        let eco_on = eco_fullscreen_only.load(Ordering::Relaxed);
+        if !should_record_now(eco_on, &privacy_target, &mut privacy_cache) {
+            if let Ok(mut ap) = audio.lock() {
+                ap.pause_keep_ring();
+            }
+            standby_flag.store(true, Ordering::Relaxed);
+            was_in_standby = true;
+            fs_watcher.set_active(true);
+            // Block on Condvar woken by WinEventFullscreenWatcher (2s fallback catches F11 resizes).
+            wait_standby_event(&stop, &wake, Duration::from_secs(2));
+            continue;
+        }
+        fs_watcher.set_active(false);
+
+        if was_in_standby {
+            was_in_standby = false;
+            standby_flag.store(false, Ordering::Relaxed);
+            // Fresh session after standby so an older game's clips do not splice into a new game.
+            if let Ok(mut r) = ring.lock() {
+                r.clear();
+            }
+            if let Ok(mut ap) = audio.lock() {
+                ap.start_fresh(&params);
+            }
+        } else {
+            standby_flag.store(false, Ordering::Relaxed);
+            if let Ok(mut ap) = audio.lock() {
+                if !ap.active {
+                    ap.start_fresh(&params);
+                }
+            }
+        }
+
         if let Ok(mut r) = ring.lock() {
             r.reset_stream_state();
         }
@@ -1022,7 +1178,9 @@ fn supervisor_loop(
         let mut got_fragment = false;
         let mut drop_current_frag = false;
         let mut skipped_during_pause = false;
-        let mut privacy_cache = PrivacyCache::new();
+        let mut last_eco_check = Instant::now();
+        let mut eco_inactive_since: Option<Instant> = None;
+        let mut entering_standby = false;
         loop {
             match stdout.read(&mut chunk) {
                 Ok(0) => break,
@@ -1057,6 +1215,22 @@ fn supervisor_loop(
                     if parse_res.is_err() {
                         break;
                     }
+
+                    // Check eco/target trigger every 500ms; allow a 15s Alt+Tab grace window
+                    // before stopping ffmpeg so short desktop checks don't interrupt clips.
+                    if last_eco_check.elapsed() >= Duration::from_millis(500) {
+                        last_eco_check = Instant::now();
+                        let eco_on = eco_fullscreen_only.load(Ordering::Relaxed);
+                        if should_record_now(eco_on, &privacy_target, &mut privacy_cache) {
+                            eco_inactive_since = None;
+                        } else {
+                            let since = *eco_inactive_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= ECO_ALTTAB_GRACE {
+                                entering_standby = true;
+                                break;
+                            }
+                        }
+                    }
                 }
                 Err(_) => break,
             }
@@ -1072,6 +1246,14 @@ fn supervisor_loop(
         let stderr_text = err_handle.join().unwrap_or_default();
         if stop.load(Ordering::Relaxed) {
             break;
+        }
+        if entering_standby {
+            if let Ok(mut ap) = audio.lock() {
+                ap.pause_keep_ring();
+            }
+            standby_flag.store(true, Ordering::Relaxed);
+            was_in_standby = true;
+            continue;
         }
 
         let lower = stderr_text.to_lowercase();

@@ -350,6 +350,12 @@ impl AudioRingCapture {
             .unwrap_or_default()
     }
 
+    /// Stops the WASAPI capture thread (0% CPU) while keeping already-recorded
+    /// audio chunks intact in RAM so a post-game replay save still includes full audio.
+    pub fn stop_capture_keep_ring(&mut self) {
+        self.shutdown();
+    }
+
     pub fn stop(mut self) {
         self.shutdown();
     }

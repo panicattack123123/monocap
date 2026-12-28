@@ -55,23 +55,7 @@ const WM_SYNC_TRAY: u32 = WM_APP + 6;
 const WM_LL_HOTKEY: u32 = WM_APP + 7;
 
 fn should_hide_tray() -> bool {
-    if std::env::args().any(|a| a == "--no-tray") {
-        return true;
-    }
-    unsafe {
-        let name = to_wide("Local\\monohub_hide_child_trays");
-        let h = windows_sys::Win32::System::Threading::OpenMutexW(
-            0x0010_0000,
-            0,
-            name.as_ptr(),
-        );
-        if !h.is_null() {
-            let _ = windows_sys::Win32::Foundation::CloseHandle(h);
-            true
-        } else {
-            false
-        }
-    }
+    mono_core::win::should_hide_child_tray()
 }
 
 const HK_REPLAY: i32 = 1;
@@ -301,6 +285,7 @@ const CMD_SHOT_WINDOW: usize = 105;
 const CMD_OPEN_CLIPS: usize = 106;
 const CMD_OPEN_SHOTS: usize = 107;
 const CMD_QUIT: usize = 108;
+const CMD_TOGGLE_ECO: usize = 109;
 
 #[derive(Clone, Copy)]
 pub enum ShotMode {
@@ -407,6 +392,7 @@ impl AppCore {
                 false,
                 ReplayStatus {
                     running: false,
+                    standby: false,
                     saving: false,
                     privacy_paused: false,
                     seconds: 0,
@@ -619,6 +605,24 @@ impl AppCore {
             l.pick("Буфер отката включён", "Replay buffer ON").into()
         } else {
             l.pick("Буфер отката остановлен", "Replay buffer OFF").into()
+        }));
+    }
+
+    pub fn toggle_eco_mode(self: &Arc<Self>) {
+        let mut next = match self.config.lock() {
+            Ok(c) => c.clone(),
+            Err(_) => return,
+        };
+        next.replay_eco_fullscreen_only = !next.replay_eco_fullscreen_only;
+        let eco = next.replay_eco_fullscreen_only;
+        let l = next.lang;
+        self.apply_config(next);
+        self.push_ui(UiEvent::Toast(if eco {
+            l.pick("Эко-режим: запись только в fullscreen", "Eco mode: fullscreen only")
+                .into()
+        } else {
+            l.pick("Запись буфера 24/7 (всегда)", "Replay buffer: always ON (24/7)")
+                .into()
         }));
     }
 
@@ -917,7 +921,8 @@ pub fn spawn_tray_and_hotkeys(core: Arc<AppCore>) -> JoinHandle<()> {
 
         let (_, status) = core.replay_status();
         let l = core.lang();
-        if !should_hide_tray() {
+        let initial_hide_tray = should_hide_tray();
+        if !initial_hide_tray {
             add_tray_icon(
                 hwnd,
                 if status.running { st.icon_on } else { st.icon_off },
@@ -926,20 +931,13 @@ pub fn spawn_tray_and_hotkeys(core: Arc<AppCore>) -> JoinHandle<()> {
             st.tray_shown = true;
         }
 
-        // Background watcher that syncs tray visibility with monohub every 1.5s
-        {
-            let core_w = core.clone();
+        // Edge-triggered watcher synced via monohub Win32 events (instant wake, 0 idle WM_SYNC_TRAY)
+        let _tray_sync_watcher = {
             let hwnd_raw = hwnd as isize;
-            thread::spawn(move || {
-                while !core_w.stop.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(1500));
-                    if core_w.stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    PostMessageW(hwnd_raw as HWND, WM_SYNC_TRAY, 0, 0);
-                }
-            });
-        }
+            mono_core::win::ChildTraySyncWatcher::spawn(initial_hide_tray, move |_hide| {
+                PostMessageW(hwnd_raw as HWND, WM_SYNC_TRAY, 0, 0);
+            })
+        };
 
         HOOK_TRAY_HWND.store(hwnd as isize, Ordering::Release);
         let (ll_tid, ll_ok, ll_thread) = spawn_ll_keyboard_hook();
@@ -1085,6 +1083,7 @@ unsafe extern "system" fn tray_wndproc(
                 CMD_OPEN_UI => st.core.push_ui(UiEvent::ShowWindow),
                 CMD_SAVE_REPLAY => st.core.trigger_save_replay(),
                 CMD_TOGGLE_REPLAY => st.core.toggle_replay(),
+                CMD_TOGGLE_ECO => st.core.toggle_eco_mode(),
                 CMD_SHOT_REGION => st.core.trigger_shot_via(ShotMode::Region, false, "TrayMenu"),
                 CMD_SHOT_MONITOR => st.core.trigger_shot_via(ShotMode::Monitor, false, "TrayMenu"),
                 CMD_SHOT_WINDOW => st.core.trigger_shot_via(ShotMode::Window, false, "TrayMenu"),
@@ -1191,6 +1190,9 @@ unsafe fn show_context_menu(hwnd: HWND, core: &AppCore) {
 
     let status_label = if !has_ff {
         l.pick("Откат: нет ffmpeg.exe", "Replay: no ffmpeg.exe").to_string()
+    } else if st.standby {
+        l.pick("Откат: ожидание fullscreen (GPU 0%)", "Replay: standby (GPU 0%)")
+            .to_string()
     } else if st.running {
         let mb = st.bytes as f64 / (1024.0 * 1024.0);
         if st.seconds > 0 {
@@ -1240,6 +1242,15 @@ unsafe fn show_context_menu(hwnd: HWND, core: &AppCore) {
             l.pick("Остановить буфер", "Stop Replay Buffer")
         } else {
             l.pick("Запустить буфер", "Start Replay Buffer")
+        },
+    );
+    add(
+        MF_STRING,
+        CMD_TOGGLE_ECO,
+        if cfg.replay_eco_fullscreen_only {
+            l.pick("Эко-режим (только fullscreen)  ✓", "Eco mode (fullscreen only)  ✓")
+        } else {
+            l.pick("Эко-режим (только fullscreen)", "Eco mode (fullscreen only)")
         },
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, null());

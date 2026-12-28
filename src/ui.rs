@@ -380,10 +380,16 @@ impl MonocapApp {
         ));
     }
 
-    fn render_top_bar(&mut self, ctx: &egui::Context, running: bool, secs: usize) {
+    fn render_top_bar(&mut self, ctx: &egui::Context, running: bool, standby: bool, secs: usize) {
         let l = self.draft.lang;
         let th = self.theme.tokens;
-        let dot_col = if running { th.ok } else { th.muted };
+        let dot_col = if running && !standby {
+            th.ok
+        } else if running && standby {
+            th.warn
+        } else {
+            th.muted
+        };
 
         egui::TopBottomPanel::top("monocap_top")
             .frame(
@@ -415,7 +421,13 @@ impl MonocapApp {
 
                     ui.add_space(6.0);
 
-                    let pill = if running {
+                    let pill = if running && standby {
+                        if secs > 0 {
+                            format!("ECO · {secs}{}", l.pick("с", "s"))
+                        } else {
+                            "ECO".to_string()
+                        }
+                    } else if running {
                         format!("ON · {secs}{}", l.pick("с", "s"))
                     } else {
                         "OFF".to_string()
@@ -553,7 +565,23 @@ impl MonocapApp {
             } else if st.saving {
                 l.pick("Сохранение отката…", "Saving replay…").to_string()
             } else if st.running {
-                if st.privacy_paused {
+                if st.standby {
+                    let target = cfg.privacy_target_exe.trim();
+                    let base = if !target.is_empty() {
+                        format!("{} {} · GPU 0%", l.pick("Ожидание", "Waiting for"), target)
+                    } else {
+                        l.pick(
+                            "Ожидание fullscreen / игры · GPU 0%",
+                            "Standby (waiting for fullscreen) · GPU 0%",
+                        )
+                        .to_string()
+                    };
+                    if st.seconds > 0 {
+                        format!("{base}  ·  {} {}", st.seconds, l.pick("с в RAM", "s in RAM"))
+                    } else {
+                        base
+                    }
+                } else if st.privacy_paused {
                     format!(
                         "{} ({})  ·  {} / {} {}  ·  {:.0} {}",
                         l.pick("Пауза вне", "Paused outside"),
@@ -611,7 +639,11 @@ impl MonocapApp {
             if frac > 0.0 {
                 let mut fill = bar_rect;
                 fill.set_width(bar_rect.width() * frac);
-                let fill_col = if st.privacy_paused { th.warn } else { th.ok };
+                let fill_col = if st.privacy_paused || st.standby {
+                    th.warn
+                } else {
+                    th.ok
+                };
                 ui.painter()
                     .rect_filled(fill, Rounding::same(2.0), fill_col);
             }
@@ -637,7 +669,7 @@ impl MonocapApp {
                         self.core.download_ffmpeg_async();
                     }
                 } else {
-                    let save_enabled = st.running && st.seconds > 0 && !st.saving;
+                    let save_enabled = st.seconds > 0 && !st.saving;
                     let save_btn = egui::Button::new(
                         RichText::new(format!(
                             "{} ({})",
@@ -673,6 +705,27 @@ impl MonocapApp {
                         self.core.toggle_replay();
                         if let Ok(c) = self.core.config.lock() {
                             self.draft.replay_enabled = c.replay_enabled;
+                        }
+                    }
+                    if ui
+                        .add(secondary_btn(
+                            ui.ctx(),
+                            if cfg.replay_eco_fullscreen_only {
+                                l.pick("Эко: Fullscreen", "Eco: Fullscreen")
+                            } else {
+                                l.pick("Режим: 24/7", "Mode: 24/7")
+                            },
+                            30.0,
+                        ))
+                        .on_hover_text(l.pick(
+                            "Автостарт ffmpeg только в полноэкранных играх/приложениях (GPU 0% на рабочем столе)",
+                            "Auto-start ffmpeg only in fullscreen apps/games (0% GPU on desktop)",
+                        ))
+                        .clicked()
+                    {
+                        self.core.toggle_eco_mode();
+                        if let Ok(c) = self.core.config.lock() {
+                            self.draft.replay_eco_fullscreen_only = c.replay_eco_fullscreen_only;
                         }
                     }
                 }
@@ -1017,6 +1070,22 @@ impl MonocapApp {
                         }
                     }
                 });
+            }
+
+            ui.add_space(4.0);
+            if ui
+                .checkbox(
+                    &mut self.draft.replay_eco_fullscreen_only,
+                    RichText::new(l.pick(
+                        "Эко-режим: записывать только в играх / fullscreen (GPU 0% на рабочем столе)",
+                        "Eco mode: record only in games / fullscreen (0% GPU on desktop)",
+                    ))
+                    .font(FontId::new(12.0, FontFamily::Proportional))
+                    .color(th.text),
+                )
+                .changed()
+            {
+                changed = true;
             }
 
             ui.add_space(4.0);
@@ -1523,7 +1592,7 @@ impl eframe::App for MonocapApp {
         self.handle_rebind_input(ctx);
 
         let (_, st) = self.core.replay_status();
-        self.render_top_bar(ctx, st.running, st.seconds);
+        self.render_top_bar(ctx, st.running, st.standby, st.seconds);
 
         egui::CentralPanel::default()
             .frame(

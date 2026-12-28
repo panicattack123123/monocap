@@ -148,6 +148,8 @@ fn default_chime_volume() -> f32 {
 pub struct AppConfig {
     pub lang: Lang,
     pub replay_enabled: bool,
+    #[serde(default = "default_true")]
+    pub replay_eco_fullscreen_only: bool,
     pub buffer_secs: u32,
     pub cqp: u8,
     pub fps: u32,
@@ -188,6 +190,7 @@ impl Default for AppConfig {
         Self {
             lang: Lang::default(),
             replay_enabled: true,
+            replay_eco_fullscreen_only: true,
             buffer_secs: 90,
             cqp: 18,
             fps: 60,
@@ -282,7 +285,8 @@ impl AppConfig {
     }
 
     pub fn replay_pipeline_differs(&self, other: &Self) -> bool {
-        self.buffer_secs != other.buffer_secs
+        self.replay_eco_fullscreen_only != other.replay_eco_fullscreen_only
+            || self.buffer_secs != other.buffer_secs
             || self.cqp != other.cqp
             || self.fps != other.fps
             || self.display_name != other.display_name

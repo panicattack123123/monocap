@@ -685,6 +685,7 @@ impl AppCore {
             });
 
         let core = self.clone();
+        let save_seq = crate::toast::next_replay_seq();
         // Use try_lock so WM_HOTKEY on the tray thread never stalls behind ReplayEngine::stop().
         let res = match self.replay.try_lock() {
             Ok(r) => r.save_async(clips_dir, move |done| match done {
@@ -692,7 +693,10 @@ impl AppCore {
                     if play_sound {
                         crate::audio::play_save_chime(chime_vol);
                     }
-                    crate::toast::show_replay_saved(lang.pick("Откат сохранён", "Replay saved"));
+                    crate::toast::show_replay_saved(
+                        lang.pick("Откат сохранён", "Replay saved"),
+                        save_seq,
+                    );
                     let name = path
                         .file_name()
                         .and_then(|s| s.to_str())
@@ -720,13 +724,23 @@ impl AppCore {
                         name,
                     );
                 }
-                Err(e) => core.notify(lang.pick("Ошибка сохранения отката", "Replay save failed"), e),
+                Err(e) => {
+                    crate::toast::show_replay_error(
+                        lang.pick("Ошибка сохранения", "Replay save failed"),
+                        save_seq,
+                    );
+                    core.notify(lang.pick("Ошибка сохранения отката", "Replay save failed"), e);
+                }
             }),
             Err(_) => Err(lang.pick("Буфер занят — повтори через секунду", "Buffer busy — retry in a moment").into()),
         };
 
-        if let Err(e) = res {
-            self.notify(lang.pick("Откат не готов", "Replay not ready"), e);
+        match res {
+            Ok(()) => crate::toast::show_replay_saving(
+                lang.pick("Сохранение отката…", "Saving replay…"),
+                save_seq,
+            ),
+            Err(e) => self.notify(lang.pick("Откат не готов", "Replay not ready"), e),
         }
     }
 

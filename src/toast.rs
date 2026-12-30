@@ -2,7 +2,7 @@
 //! and smooth 120 Hz slide+fade animation, shown top-center on the active monitor.
 
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,33 +28,96 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::annotate::draw_filled_circle_aa;
 
-const TOAST_W: i32 = 224;
+const TOAST_W: i32 = 236;
 const TOAST_H: i32 = 38;
 const IN_MS: u64 = 150;
 const HOLD_MS: u64 = 1500;
+const ERROR_HOLD_MS: u64 = 2200;
+const SAVING_HOLD_MS: u64 = 30_000;
 const OUT_MS: u64 = 180;
 const TIMER_ID: usize = 1;
 const TIMER_INTERVAL_MS: u32 = 8;
 const WM_SHOW_OSD: u32 = WM_APP + 10;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OsdTone {
+    Saving,
+    Ok,
+    Error,
+}
+
+impl OsdTone {
+    fn hold_ms(self) -> u64 {
+        match self {
+            Self::Saving => SAVING_HOLD_MS,
+            Self::Ok => HOLD_MS,
+            Self::Error => ERROR_HOLD_MS,
+        }
+    }
+}
+
 struct OsdShared {
     text: String,
+    tone: OsdTone,
+    hold_ms: u64,
     shown_at: Instant,
+    last_done_seq: u64,
+}
+
+impl OsdShared {
+    fn apply_update(&mut self, text: &str, tone: OsdTone, seq: u64, now: Instant) -> bool {
+        if tone == OsdTone::Saving {
+            if seq != 0 && self.last_done_seq >= seq {
+                return false;
+            }
+        } else if seq > self.last_done_seq {
+            self.last_done_seq = seq;
+        }
+        self.text = text.to_string();
+        self.tone = tone;
+        self.hold_ms = tone.hold_ms();
+        self.shown_at = now;
+        true
+    }
 }
 
 static OSD_HWND: AtomicIsize = AtomicIsize::new(0);
+static OSD_STARTED: AtomicBool = AtomicBool::new(false);
+static OSD_SEQ: AtomicU64 = AtomicU64::new(0);
 static OSD_SHARED: OnceLock<Mutex<OsdShared>> = OnceLock::new();
 
-pub fn show_replay_saved(text: &str) {
+pub fn next_replay_seq() -> u64 {
+    OSD_SEQ.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+pub fn show_replay_saving(text: &str, seq: u64) {
+    show_osd(text, OsdTone::Saving, seq);
+}
+
+pub fn show_replay_saved(text: &str, seq: u64) {
+    show_osd(text, OsdTone::Ok, seq);
+}
+
+pub fn show_replay_error(text: &str, seq: u64) {
+    show_osd(text, OsdTone::Error, seq);
+}
+
+fn show_osd(text: &str, tone: OsdTone, seq: u64) {
     let lock = OSD_SHARED.get_or_init(|| {
         Mutex::new(OsdShared {
             text: String::new(),
+            tone: OsdTone::Ok,
+            hold_ms: HOLD_MS,
             shown_at: Instant::now(),
+            last_done_seq: 0,
         })
     });
-    if let Ok(mut g) = lock.lock() {
-        g.text = text.to_string();
-        g.shown_at = Instant::now();
+    let updated = lock
+        .lock()
+        .map(|mut g| g.apply_update(text, tone, seq, Instant::now()))
+        .unwrap_or(false);
+    if !updated {
+        return;
     }
 
     let existing = OSD_HWND.load(Ordering::Acquire);
@@ -65,7 +128,14 @@ pub fn show_replay_saved(text: &str) {
         return;
     }
 
-    thread::spawn(|| unsafe { run_osd_window() });
+    // Spawn at most one OSD thread; if creation is already in flight, run_osd_window
+    // posts WM_SHOW_OSD right after storing OSD_HWND and picks up the latest OSD_SHARED.
+    if OSD_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        thread::spawn(|| unsafe { run_osd_window() });
+    }
 }
 
 struct OsdState {
@@ -115,7 +185,7 @@ unsafe fn create_toast_dib(dc: HDC) -> (HBITMAP, *mut u8) {
     (bmp, bits as *mut u8)
 }
 
-unsafe fn render_osd_frame(st: &mut OsdState, label: &str) {
+unsafe fn render_osd_frame(st: &mut OsdState, label: &str, tone: OsdTone) {
     let len = (TOAST_W * TOAST_H * 4) as usize;
     let bgra = std::slice::from_raw_parts_mut(st.bits, len);
     let text_buf = std::slice::from_raw_parts_mut(st.text_bits, len);
@@ -163,11 +233,15 @@ unsafe fn render_osd_frame(st: &mut OsdState, label: &str) {
         }
     }
 
-    // 2. Semantic `ok` status indicator dot
+    // 2. Semantic status indicator dot (warn while saving, ok when saved, danger on error)
     let uw = TOAST_W as u32;
     let uh = TOAST_H as u32;
-    let ok_rgb = [th.ok.r(), th.ok.g(), th.ok.b()];
-    draw_filled_circle_aa(bgra, uw, uh, 22.0, 19.0, 4.5, ok_rgb);
+    let dot_col = match tone {
+        OsdTone::Saving => th.warn,
+        OsdTone::Ok => th.ok,
+        OsdTone::Error => th.danger,
+    };
+    draw_filled_circle_aa(bgra, uw, uh, 22.0, 19.0, 4.5, [dot_col.r(), dot_col.g(), dot_col.b()]);
 
     // 3. Render text into scratch DIB and alpha-composite onto premultiplied bgra
     text_buf.fill(0);
@@ -279,6 +353,7 @@ unsafe fn run_osd_window() {
         if !text_dc.is_null() {
             DeleteDC(text_dc);
         }
+        OSD_STARTED.store(false, Ordering::Release);
         return;
     }
     let old_bmp = SelectObject(mem_dc, bmp);
@@ -334,6 +409,7 @@ unsafe fn run_osd_window() {
         state_ptr as *const _,
     );
     if hwnd.is_null() {
+        OSD_STARTED.store(false, Ordering::Release);
         drop(Box::from_raw(state_ptr));
         return;
     }
@@ -348,6 +424,7 @@ unsafe fn run_osd_window() {
     }
 
     OSD_HWND.store(0, Ordering::Release);
+    OSD_STARTED.store(false, Ordering::Release);
     drop(Box::from_raw(state_ptr));
 }
 
@@ -380,19 +457,19 @@ unsafe extern "system" fn osd_wndproc(
             st.target_x = tx;
             st.target_y = ty;
 
-            let label = OSD_SHARED
+            let (label, tone, hold_ms) = OSD_SHARED
                 .get()
                 .and_then(|m| {
                     m.lock().ok().map(|mut g| {
                         if was_visible {
                             g.shown_at = Instant::now() - Duration::from_millis(IN_MS);
                         }
-                        g.text.clone()
+                        (g.text.clone(), g.tone, g.hold_ms)
                     })
                 })
-                .unwrap_or_default();
+                .unwrap_or_else(|| (String::new(), OsdTone::Ok, HOLD_MS));
 
-            render_osd_frame(st, &label);
+            render_osd_frame(st, &label, tone);
             let show_y = if was_visible {
                 apply_layered(hwnd, st, st.target_y, 255);
                 st.hold_rendered = true;
@@ -412,7 +489,7 @@ unsafe extern "system" fn osd_wndproc(
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             st.visible = true;
-            let first_tick = if was_visible { HOLD_MS as u32 } else { TIMER_INTERVAL_MS };
+            let first_tick = if was_visible { hold_ms as u32 } else { TIMER_INTERVAL_MS };
             SetTimer(hwnd, TIMER_ID, first_tick, None);
             0
         }
@@ -421,10 +498,10 @@ unsafe extern "system" fn osd_wndproc(
                 KillTimer(hwnd, TIMER_ID);
                 return 0;
             }
-            let elapsed = OSD_SHARED
+            let (elapsed, hold_ms) = OSD_SHARED
                 .get()
-                .and_then(|m| m.lock().ok().map(|g| g.shown_at.elapsed()))
-                .unwrap_or_else(|| Duration::from_secs(10));
+                .and_then(|m| m.lock().ok().map(|g| (g.shown_at.elapsed(), g.hold_ms)))
+                .unwrap_or_else(|| (Duration::from_secs(60), HOLD_MS));
             let ms = elapsed.as_millis() as u64;
 
             if ms < IN_MS {
@@ -433,20 +510,20 @@ unsafe extern "system" fn osd_wndproc(
                 let y = st.target_y - ((1.0 - ease_out) * 14.0).round() as i32;
                 let alpha = (255.0 * ease_out).round() as u8;
                 apply_layered(hwnd, st, y, alpha);
-            } else if ms < IN_MS + HOLD_MS {
+            } else if ms < IN_MS + hold_ms {
                 if !st.hold_rendered {
                     apply_layered(hwnd, st, st.target_y, 255);
                     st.hold_rendered = true;
                 }
                 // Sleep cleanly until fade-out begins instead of redrawing 120Hz while static.
-                let rem = (IN_MS + HOLD_MS - ms).max(16) as u32;
+                let rem = (IN_MS + hold_ms - ms).max(16) as u32;
                 SetTimer(hwnd, TIMER_ID, rem, None);
             } else {
                 if st.hold_rendered {
                     st.hold_rendered = false;
                     SetTimer(hwnd, TIMER_ID, TIMER_INTERVAL_MS, None);
                 }
-                let out_ms = ms - IN_MS - HOLD_MS;
+                let out_ms = ms - IN_MS - hold_ms;
                 if out_ms >= OUT_MS {
                     KillTimer(hwnd, TIMER_ID);
                     ShowWindow(hwnd, SW_HIDE);
@@ -463,5 +540,41 @@ unsafe extern "system" fn osd_wndproc(
         }
         WM_DESTROY => 0,
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osd_saving_to_saved_and_stale_saving_guard() {
+        let now = Instant::now();
+        let mut st = OsdShared {
+            text: String::new(),
+            tone: OsdTone::Ok,
+            hold_ms: HOLD_MS,
+            shown_at: now,
+            last_done_seq: 0,
+        };
+
+        assert!(st.apply_update("Saving replay…", OsdTone::Saving, 1, now));
+        assert_eq!(st.tone, OsdTone::Saving);
+        assert_eq!(st.hold_ms, SAVING_HOLD_MS);
+
+        assert!(st.apply_update("Replay saved", OsdTone::Ok, 1, now));
+        assert_eq!(st.tone, OsdTone::Ok);
+        assert_eq!(st.hold_ms, HOLD_MS);
+
+        // If callback finished before show_replay_saving ran on caller thread, stale Saving is ignored.
+        assert!(st.apply_update("Replay save failed", OsdTone::Error, 2, now));
+        assert_eq!(st.tone, OsdTone::Error);
+        assert_eq!(st.hold_ms, ERROR_HOLD_MS);
+        assert!(!st.apply_update("Saving replay…", OsdTone::Saving, 2, now));
+        assert_eq!(st.tone, OsdTone::Error);
+
+        // Next save sequence works normally.
+        assert!(st.apply_update("Saving replay…", OsdTone::Saving, 3, now));
+        assert_eq!(st.tone, OsdTone::Saving);
     }
 }

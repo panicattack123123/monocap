@@ -1,16 +1,18 @@
-# monocap
+# mono.cap (`monocap`) — RAM Instant Replay, Screenshots & 1-Click Discord Compression
 
-Minimalist monochrome Windows 11 utility unifying hardware-accelerated instant replay (`OBS`-style zero-SSD-wear RAM ring buffer), `ShareX`-style annotated screenshots, and built-in 1-click SHA-256 auto-updates.
+Free, open-source, minimalist Windows 11 utility written in **Rust** unifying hardware-accelerated instant replay (`OBS`/`ShadowPlay`-style zero-SSD-wear RAM ring buffer), `ShareX`-style annotated screenshots, inline session gallery previews, and **1-click `monopress` handoff** to crush clips under Discord's 10 MB limit without Nitro.
 
 [![Download](https://img.shields.io/badge/Download-Latest_.exe-FAFAFA?style=flat-square&labelColor=09090B)](https://github.com/panicattack123123/monocap/releases/latest)
+[![monopress](https://img.shields.io/badge/Compress_with-monopress-18181B?style=flat-square&labelColor=09090B)](https://github.com/panicattack123123/monopress/releases/latest)
 [![monohub](https://img.shields.io/badge/Install_via-monohub-18181B?style=flat-square&labelColor=09090B)](https://github.com/panicattack123123/monohub/releases/latest)
-[![Platform](https://img.shields.io/badge/Platform-Windows_11-18181B?style=flat-square&labelColor=09090B)](https://panicattack123123.github.io/mono/)
+[![Website](https://img.shields.io/badge/Website-mono_suite-18181B?style=flat-square&labelColor=09090B)](https://panicattack123123.github.io/mono/)
 [![License](https://img.shields.io/badge/License-MIT-18181B?style=flat-square&labelColor=09090B)](LICENSE)
 
 ![monocap screenshot](assets/screenshot.png)
 
 ## Features
 
+- **Inline Clip Previews & 1-Click MonoPress Handoff (`v0.5.0`)**: Preview saved replays and screenshots directly inside `monocap`'s session history and click **Compress** (`Сжать`) to send any clip straight into **[monopress](https://github.com/panicattack123123/monopress)** for Discord `10 MB` / Telegram `50 MB` GPU compression and clipboard `Ctrl+V`.
 - **Zero-SSD-Wear Instant Replay (`Ctrl+]`)**: Hardware-accelerated `ddagrab` capture into an in-memory rolling fragmented-MP4 buffer (`30 / 60 / 90 / 120s`, `CQP 16 / 18 / 20 / 23`, `30 / 60 fps` CFR, `Arc<Vec<u8>>` zero-copy snapshot, `+faststart` MP4 remux on save, optional soft confirmation chime).
 - **Auto GPU & Multi-Monitor Detection**: DXGI enumerates active monitors and automatically selects `hevc_nvenc` (zero-copy on the monitor's NVIDIA GPU), `hevc_amf`, `hevc_qsv`, or `libx264` fallback. Optional `4:3 -> 16:9` stretch for Discord/Telegram.
 - **Survives Alt+Tab / Win+L / UAC & Privacy Auto-Pause**: Multi-segment RAM buffer preserves compatible fragments across DXGI restarts and concatenates them cleanly on save. Optional `privacy_target_exe` auto-pauses buffering when you Alt+Tab out of your game.
@@ -50,7 +52,10 @@ Part of a minimalist monochrome Windows utility suite:
 - **[monotrack](https://github.com/panicattack123123/monotrack)** — Screen-time & activity tracker with smart media AFK bypass
 - **[monoled](https://github.com/panicattack123123/monoled)** — Bluetooth LE LED strip controller with Ambilight & WASAPI Music Sync
 - **[monovpn](https://github.com/panicattack123123/monovpn)** — Minimalist sing-box VPN client (VLESS/Reality, TUN & System Proxy)
-- **[monocap](https://github.com/panicattack123123/monocap)** — Instant replay buffer & annotated screenshots
+- **[monocap](https://github.com/panicattack123123/monocap)** — Instant replay buffer (RAM, 0 SSD wear) & annotated screenshots
+- **[monopress](https://github.com/panicattack123123/monopress)** — Native GPU/CPU video compressor for Discord 10 MB & Telegram limits
+- **[monodrop](https://github.com/panicattack123123/monodrop)** — Local LAN phone ↔ PC drop feed via QR
+- **[monohub](https://github.com/panicattack123123/monohub)** — Unified launcher, SHA-256 updater & single tray icon consolidator
 
 ## License
 

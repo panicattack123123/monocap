@@ -7,6 +7,7 @@ mod audio;
 mod config;
 mod display;
 mod i18n;
+mod gallery;
 mod replay;
 mod screenshot;
 mod toast;
@@ -27,6 +28,20 @@ use tray::{build_app_icon_rgba, AppCore};
 use ui::MonocapApp;
 
 fn main() -> eframe::Result<()> {
+    let raw: Vec<_> = std::env::args_os().collect();
+    if let Some(pair) = raw.windows(2).find(|a| a[0] == "--gallery-test") {
+        let root = std::path::PathBuf::from(&pair[1]);
+        if let Some(send) = raw.windows(2).find(|a| a[0] == "--gallery-test-send") {
+            return gallery::demo_send(root, std::path::PathBuf::from(&send[1]));
+        }
+        let lang = if raw.iter().any(|a| a == "--lang-en") { Lang::En } else { Lang::Ru };
+        let shot = raw.windows(2).find(|a| a[0] == "--screenshot").map(|a| std::path::PathBuf::from(&a[1]));
+        let scale = raw.windows(2).find(|a| a[0] == "--gallery-test-scale")
+            .and_then(|a| a[1].to_str()).and_then(|a| a.parse::<f32>().ok()).unwrap_or(0.0);
+        let all = raw.iter().any(|a| a == "--gallery-test-all");
+        let select_png = raw.iter().any(|a| a == "--gallery-test-png");
+        return gallery::run_demo(root, lang, shot, scale, all, select_png);
+    }
     mono_core::updater::cleanup_old_update_files();
 
     unsafe {
@@ -74,7 +89,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("mono.cap")
             .with_icon(icon)
-            .with_inner_size([540.0, 520.0])
+            .with_inner_size([540.0, 650.0])
             .with_min_inner_size([500.0, 440.0])
             .with_decorations(false)
             .with_transparent(false)

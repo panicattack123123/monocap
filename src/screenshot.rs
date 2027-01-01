@@ -1656,37 +1656,109 @@ pub fn build_cf_dib(img: &ImageBgra) -> Vec<u8> {
     out
 }
 
-pub fn copy_png_file_to_clipboard(path: &Path) -> Result<(), String> {
-    let file = File::open(path).map_err(|e| format!("Открыть PNG: {e}"))?;
-    let decoder = png::Decoder::new(std::io::BufReader::new(file));
-    let mut reader = decoder
-        .read_info()
-        .map_err(|e| format!("Декодировать PNG: {e}"))?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let info = reader
-        .next_frame(&mut buf)
-        .map_err(|e| format!("Прочитать PNG: {e}"))?;
-    let bytes = &buf[..info.buffer_size()];
-    let px_count = (info.width * info.height) as usize;
-    let mut bgra = Vec::with_capacity(px_count * 4);
-    match info.color_type {
-        png::ColorType::Rgb => {
-            for px in bytes.chunks_exact(3) {
-                bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
-            }
+// Saved PNGs may have been modified after capture. Bound decoder allocations,
+ // header dimensions and encoded data before allocating the output image.
+const SAVED_PNG_MAX_BYTES: u64 = 128 * 1024 * 1024;
+const SAVED_PNG_MAX_PIXELS: usize = 40_000_000;
+const SAVED_PNG_MAX_SIDE: u32 = 16384;
+const SAVED_PNG_DECODE_LIMIT: Duration = Duration::from_secs(8);
+
+pub(crate) struct DecodedPng {
+    pub width: u32,
+    pub height: u32,
+    pub dpi: Option<(u32, u32)>,
+    channels: usize,
+    bytes: Vec<u8>,
+}
+impl DecodedPng {
+    pub fn rgba_at(&self, x: usize, y: usize) -> [u8; 4] {
+        let start = (y * self.width as usize + x) * self.channels;
+        let p = &self.bytes[start..start + self.channels];
+        match self.channels {
+            1 => [p[0], p[0], p[0], 255],
+            2 => [p[0], p[0], p[0], p[1]],
+            3 => [p[0], p[1], p[2], 255],
+            4 => [p[0], p[1], p[2], p[3]],
+            _ => unreachable!("normalised PNG channels"),
         }
-        png::ColorType::Rgba => {
-            for px in bytes.chunks_exact(4) {
-                bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-            }
-        }
-        _ => return Err("Неподдерживаемый формат PNG".to_string()),
     }
-    copy_to_clipboard(&ImageBgra {
-        width: info.width,
-        height: info.height,
-        bgra,
-    })
+
+    fn into_bgra(self) -> ImageBgra {
+        let (width, height) = (self.width, self.height);
+        let bgra = if self.channels == 4 {
+            let mut bgra = self.bytes;
+            for pixel in bgra.chunks_exact_mut(4) { pixel.swap(0, 2); }
+            bgra
+        } else {
+            let mut bgra = Vec::with_capacity(width as usize * height as usize * 4);
+            for y in 0..height as usize {
+                for x in 0..width as usize {
+                    let [r, g, b, a] = self.rgba_at(x, y);
+                    bgra.extend_from_slice(&[b, g, r, a]);
+                }
+            }
+            bgra
+        };
+        ImageBgra { width, height, bgra }
+    }
+}
+
+struct PngRead<R, F> { inner: R, cancelled: F, deadline: Instant }
+impl<R: std::io::Read, F: Fn() -> bool> std::io::Read for PngRead<R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if (self.cancelled)() || Instant::now() >= self.deadline {
+            // Interrupted would make read_exact retry forever.
+            return Err(std::io::Error::other("PNG decode cancelled or timed out"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+fn saved_png_pixels(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 || width > SAVED_PNG_MAX_SIDE || height > SAVED_PNG_MAX_SIDE { return None; }
+    (width as usize).checked_mul(height as usize).filter(|n| *n <= SAVED_PNG_MAX_PIXELS)
+}
+
+pub(crate) fn decode_saved_png(path: &Path, cancelled: impl Fn() -> bool) -> Result<DecodedPng, String> {
+    use std::io::Read;
+    let file = File::open(path).map_err(|e| format!("Open PNG: {e}"))?;
+    let metadata = file.metadata().map_err(|e| format!("PNG metadata: {e}"))?;
+    if !metadata.is_file() || metadata.len() > SAVED_PNG_MAX_BYTES { return Err("PNG exceeds the file limit (128 MiB)".into()); }
+    let deadline = Instant::now() + SAVED_PNG_DECODE_LIMIT;
+    let input = PngRead { inner: file.take(SAVED_PNG_MAX_BYTES), cancelled: &cancelled, deadline };
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(input));
+    decoder.set_limits(png::Limits { bytes: 32 * 1024 * 1024 });
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let header = decoder.read_header_info().map_err(|e| format!("PNG header: {e}"))?;
+    let pixels = saved_png_pixels(header.width, header.height).ok_or("PNG dimensions exceed the limit (40 MP, 16384 px per side)")?;
+    if cancelled() { return Err("PNG decode cancelled".into()); }
+    let mut reader = decoder.read_info().map_err(|e| format!("PNG info: {e}"))?;
+    if reader.info().animation_control.is_some() { return Err("Animated PNG is not a saved screenshot".into()); }
+    let dpi = reader.info().pixel_dims.filter(|d| d.unit == png::Unit::Meter && d.xppu != 0 && d.yppu != 0)
+        .map(|d| ((d.xppu as f64 * 0.0254).round() as u32, (d.yppu as f64 * 0.0254).round() as u32));
+    let bytes = reader.output_buffer_size();
+    if bytes == 0 || bytes > pixels * 4 { return Err("PNG output exceeds the pixel limit".into()); }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(bytes).map_err(|_| "Not enough memory to decode PNG")?;
+    buf.resize(bytes, 0);
+    let info = reader.next_frame(&mut buf).map_err(|e| format!("PNG decode: {e}"))?;
+    let channels = info.color_type.samples();
+    if info.bit_depth != png::BitDepth::Eight || !(1..=4).contains(&channels) ||
+        saved_png_pixels(info.width, info.height).and_then(|n| n.checked_mul(channels)) != Some(info.buffer_size()) ||
+        info.buffer_size() > buf.len() || info.color_type == png::ColorType::Indexed {
+        return Err("Invalid decoded PNG dimensions or format".into());
+    }
+    if cancelled() || Instant::now() >= deadline { return Err("PNG decode cancelled or timed out".into()); }
+    buf.truncate(info.buffer_size());
+    Ok(DecodedPng { width: info.width, height: info.height, dpi, channels, bytes: buf })
+}
+
+pub(crate) fn copy_decoded_png_to_clipboard(decoded: DecodedPng, cancelled: impl Fn() -> bool) -> Result<(), String> {
+    let img = decoded.into_bgra();
+    if cancelled() { return Err("PNG copy cancelled".into()); }
+    copy_to_clipboard(&img)
 }
 
 fn copy_to_clipboard(img: &ImageBgra) -> Result<(), String> {
@@ -2884,6 +2956,22 @@ unsafe fn cancel_overlay(hwnd: HWND, st: &mut OverlayState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_png_copy_uses_original_pixels_not_thumbnail() {
+        let png = DecodedPng { width: 2, height: 2, dpi: None, channels: 4,
+            bytes: vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 32, 64, 128, 128] };
+        let bgra = png.into_bgra();
+        assert_eq!((bgra.width, bgra.height), (2, 2));
+        assert_eq!(bgra.bgra, [0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 128, 64, 32, 128]);
+        let dib = build_cf_dib(&bgra);
+        let header = std::mem::size_of::<BITMAPINFOHEADER>();
+        assert_eq!(&dib[header..], &[255, 0, 0, 255, 128, 64, 32, 128, 0, 0, 255, 255, 0, 255, 0, 255]);
+        assert_eq!(saved_png_pixels(7680, 4320), Some(33_177_600));
+        assert_eq!(saved_png_pixels(16_384, 16_384), None);
+        assert_eq!(saved_png_pixels(0, 128), None);
+        // No real clipboard access in this test.
+    }
 
     #[test]
     fn crop_dib_and_png_roundtrip_match_pixels() {

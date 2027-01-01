@@ -550,12 +550,12 @@ impl BoxSplitter {
 }
 
 /// Win32 Job Object with `KILL_ON_JOB_CLOSE` so `ffmpeg.exe` never orphans if `monocap` dies.
-struct ProcessJob(HANDLE);
+pub(crate) struct ProcessJob(HANDLE);
 unsafe impl Send for ProcessJob {}
 unsafe impl Sync for ProcessJob {}
 
 impl ProcessJob {
-    fn new() -> Option<Self> {
+    pub(crate) fn new() -> Option<Self> {
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
@@ -577,7 +577,7 @@ impl ProcessJob {
         }
     }
 
-    fn assign(&self, child: &Child) {
+    pub(crate) fn assign(&self, child: &Child) {
         unsafe {
             AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE);
         }

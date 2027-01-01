@@ -1249,12 +1249,26 @@ fn held_modifiers_label() -> String {
 
 pub(crate) enum HeaderAction { ToggleReplay, Close, Navigate(Tab) }
 
+// Keep this exclusion in sync with mono_core::theme::handle_frameless_resize:
+// the six logical points around the client edge belong to resize, not move.
+const TITLEBAR_RESIZE_BORDER: f32 = 6.0;
+
+fn titlebar_drag_hit(
+    screen: egui::Rect, titlebar: egui::Rect, controls: &[egui::Rect],
+    pos: egui::Pos2, interaction_radius: f32,
+) -> bool {
+    screen.shrink(TITLEBAR_RESIZE_BORDER).contains(pos)
+        && titlebar.contains(pos)
+        && !controls.iter().any(|rect| rect.expand(interaction_radius).contains(pos))
+}
+
 pub(crate) fn draw_cap_header(
     ctx: &egui::Context, l: Lang, th: mono_core::theme::ThemeTokens,
     running: bool, standby: bool, secs: usize, tab: Tab,
     updater: Option<&UpdaterHandle>,
 ) -> Option<HeaderAction> {
     let mut action = None;
+    let mut controls = Vec::with_capacity(5);
         let dot_col = if running && !standby {
             th.ok
         } else if running && standby {
@@ -1263,7 +1277,7 @@ pub(crate) fn draw_cap_header(
             th.muted
         };
 
-        egui::TopBottomPanel::top("monocap_top")
+        let panel = egui::TopBottomPanel::top("monocap_top")
             .frame(
                 Frame::none()
                     .fill(th.bg)
@@ -1272,8 +1286,7 @@ pub(crate) fn draw_cap_header(
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let drag = ui
-                        .horizontal(|ui| {
+                    ui.horizontal(|ui| {
                             let (rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                             ui.painter()
@@ -1284,12 +1297,7 @@ pub(crate) fn draw_cap_header(
                                     .font(font_mono_medium(15.0))
                                     .color(th.text),
                             );
-                        })
-                        .response
-                        .interact(Sense::drag());
-                    if drag.drag_started() {
-                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                    }
+                        });
 
                     ui.add_space(6.0);
 
@@ -1304,7 +1312,7 @@ pub(crate) fn draw_cap_header(
                     } else {
                         "OFF".to_string()
                     };
-                    if ui
+                    let status = ui
                         .add(
                             egui::Button::new(
                                 RichText::new(pill)
@@ -1319,20 +1327,32 @@ pub(crate) fn draw_cap_header(
                             .rounding(Rounding::same(th.radius_control))
                             .min_size(Vec2::new(0.0, 24.0)),
                         )
-                        .on_hover_text(l.pick("Вкл / выкл буфер отката", "Toggle replay buffer"))
-                        .clicked()
-                    {
+                        .on_hover_text(l.pick("Вкл / выкл буфер отката", "Toggle replay buffer"));
+                    controls.push(status.rect);
+                    if status.clicked() {
                         action = Some(HeaderAction::ToggleReplay);
                     }
 
                     if let Some(updater) = updater {
+                        // This existing widget conditionally adds a button and
+                        // returns no response. Measure the consumed row interval
+                        // (without wrapping it or changing its layout).
+                        let start = ui.next_widget_position().x;
                         update_badge_interactive(ui, updater, l == Lang::Ru, 24.0);
+                        let end = ui.next_widget_position().x;
+                        if end > start {
+                            let row = ui.min_rect();
+                            controls.push(egui::Rect::from_min_max(
+                                egui::pos2(start, row.top()),
+                                egui::pos2((end - ui.spacing().item_spacing.x).max(start), row.bottom()),
+                            ));
+                        }
                     } else {
                         mono_core::widgets::mini_tag(ui, "TEST");
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
+                        let close = ui
                             .add(
                                 egui::Button::new(
                                     RichText::new("×")
@@ -1343,9 +1363,9 @@ pub(crate) fn draw_cap_header(
                                 .stroke(Stroke::NONE)
                                 .min_size(Vec2::splat(24.0)),
                             )
-                            .on_hover_text(l.pick("Свернуть в трей", "Minimize to tray"))
-                            .clicked()
-                        {
+                            .on_hover_text(l.pick("Свернуть в трей", "Minimize to tray"));
+                        controls.push(close.rect);
+                        if close.clicked() {
                             action = Some(HeaderAction::Close);
                         }
 
@@ -1356,7 +1376,7 @@ pub(crate) fn draw_cap_header(
                             (Tab::Overview, l.pick("Обзор", "Overview")),
                         ] {
                             let active = tab == t;
-                            if ui
+                            let response = ui
                                 .add(
                                     egui::Button::new(
                                         RichText::new(label)
@@ -1370,9 +1390,9 @@ pub(crate) fn draw_cap_header(
                                     ))
                                     .rounding(Rounding::same(th.radius_control))
                                     .min_size(Vec2::new(0.0, 24.0)),
-                                )
-                                .clicked()
-                            {
+                                );
+                            controls.push(response.rect);
+                            if response.clicked() {
                                 action = Some(HeaderAction::Navigate(t));
                             }
                         }
@@ -1380,7 +1400,124 @@ pub(crate) fn draw_cap_header(
                 });
             });
 
+    // Native StartDrag must be sent on the actual mouse-down frame, not
+    // after egui's drag threshold. In particular, do not move on a press
+    // that started over a button, popup/modal, content, or resize border.
+    let pressed = ctx.input(|i| {
+        if i.pointer.primary_pressed() && i.pointer.primary_down() {
+            i.pointer.press_origin()
+        } else {
+            None
+        }
+    });
+    let modal_open = updater.is_some_and(|u| u.snapshot().modal_open);
+    if let Some(pos) = pressed {
+        let unobstructed = ctx.layer_id_at(pos).is_none_or(|layer| layer == panel.response.layer_id);
+        if !modal_open && unobstructed && titlebar_drag_hit(
+            ctx.screen_rect(), panel.response.rect, &controls, pos, ctx.style().interaction.interact_radius,
+        ) {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+    }
     action
+}
+
+
+#[cfg(test)]
+mod titlebar_drag_tests {
+    use super::*;
+    use egui::{pos2, Rect, RawInput, Event, PointerButton, Modifiers, ViewportId};
+
+    #[test]
+    fn drag_geometry_excludes_controls_and_resize_edges() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(540.0, 650.0));
+        let header = Rect::from_min_max(pos2(0.0, 0.0), pos2(540.0, 44.0));
+        let controls = [
+            Rect::from_min_max(pos2(123.0, 10.0), pos2(181.0, 34.0)), // toggle
+            Rect::from_min_max(pos2(187.0, 10.0), pos2(223.0, 34.0)), // updater
+            Rect::from_min_max(pos2(360.0, 10.0), pos2(411.0, 34.0)), // Overview
+            Rect::from_min_max(pos2(420.0, 10.0), pos2(491.0, 34.0)), // Settings
+            Rect::from_min_max(pos2(500.0, 10.0), pos2(524.0, 34.0)), // Close
+        ];
+        for point in [pos2(70.0, 20.0), pos2(270.0, 20.0), pos2(270.0, 8.0), pos2(10.0, 36.0)] {
+            assert!(titlebar_drag_hit(screen, header, &controls, point, 5.0), "free header point {point:?}");
+        }
+        for point in [pos2(150.0, 22.0), pos2(205.0, 22.0), pos2(385.0, 22.0), pos2(450.0, 22.0),
+            pos2(512.0, 22.0), pos2(356.0, 22.0), pos2(270.0, 3.0),
+            pos2(3.0, 22.0), pos2(538.0, 22.0), pos2(270.0, 45.0)] {
+            assert!(!titlebar_drag_hit(screen, header, &controls, point, 5.0), "excluded point {point:?}");
+        }
+    }
+
+    fn header_frame(ctx: &egui::Context, l: Lang, scale: f32, event: Option<(egui::Pos2, bool)>)
+        -> (bool, bool, Option<HeaderAction>) {
+        let mut input = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(540.0, 650.0))), ..Default::default() };
+        input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+        if let Some((pos, pressed)) = event {
+            input.events.push(Event::PointerMoved(pos));
+            input.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        }
+        let mut action = None;
+        let output = ctx.run(input, |ctx| {
+            handle_frameless_resize(ctx);
+            action = draw_cap_header(ctx, l, active_tokens(ctx), true, false, 60, Tab::Overview, None);
+        });
+        let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+        (commands.iter().any(|c| matches!(c, ViewportCommand::StartDrag)),
+         commands.iter().any(|c| matches!(c, ViewportCommand::BeginResize(_))),
+         action)
+    }
+
+    #[test]
+    fn titlebar_emits_native_drag_immediately_only_for_free_points() {
+        for (l, scale) in [(Lang::Ru, 1.0), (Lang::En, 1.5), (Lang::Ru, 2.0)] {
+            for (p, drag, resize) in [
+                (pos2(68.0, 22.0), true, false),  // logo
+                (pos2(270.0, 22.0), true, false), // entire central gap
+                (pos2(270.0, 8.0), true, false),  // upper free padding
+                (pos2(150.0, 22.0), false, false), // replay toggle
+                (pos2(385.0, 22.0), false, false), // Overview
+                (pos2(450.0, 22.0), false, false), // Settings
+                (pos2(512.0, 22.0), false, false), // Close
+                (pos2(270.0, 3.0), false, true), // resize top
+                (pos2(3.0, 22.0), false, true),  // resize left
+                (pos2(270.0, 80.0), false, false), // content
+            ] {
+                let ctx = egui::Context::default();
+                mono_core::theme::init_suite_theme(&ctx, &mono_core::theme::ThemeConfig::default());
+                header_frame(&ctx, l, scale, None);
+                let (actual_drag, actual_resize, action) = header_frame(&ctx, l, scale, Some((p, true)));
+                assert_eq!(actual_drag, drag, "drag at {p:?}, scale {scale}");
+                assert_eq!(actual_resize, resize, "resize at {p:?}, scale {scale}");
+                assert!(action.is_none(), "buttons activate only on release");
+                // Holding/releasing must not start another native move.
+                assert!(!header_frame(&ctx, l, scale, None).0);
+                assert!(!header_frame(&ctx, l, scale, Some((p, false))).0);
+            }
+        }
+    }
+
+    #[test]
+    fn titlebar_controls_still_click_without_moving_window() {
+        let ctx = egui::Context::default();
+        mono_core::theme::init_suite_theme(&ctx, &mono_core::theme::ThemeConfig::default());
+        let l = Lang::Ru;
+        header_frame(&ctx, l, 1.0, None);
+        for (point, expected) in [(pos2(150.0,22.0), HeaderAction::ToggleReplay),
+            (pos2(450.0,22.0), HeaderAction::Navigate(Tab::Settings)),
+            (pos2(512.0,22.0), HeaderAction::Close)] {
+            let press = header_frame(&ctx, l, 1.0, Some((point, true)));
+            assert!(!press.0 && press.2.is_none());
+            let release = header_frame(&ctx, l, 1.0, Some((point, false)));
+            assert!(!release.0);
+            match (release.2, expected) {
+                (Some(HeaderAction::ToggleReplay), HeaderAction::ToggleReplay)
+                | (Some(HeaderAction::Navigate(Tab::Settings)), HeaderAction::Navigate(Tab::Settings))
+                | (Some(HeaderAction::Close), HeaderAction::Close) => {},
+                _ => panic!("missing click at {point:?}"),
+            }
+        }
+    }
 }
 
 pub(crate) enum OverviewAction {

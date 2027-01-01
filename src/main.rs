@@ -40,7 +40,11 @@ fn main() -> eframe::Result<()> {
             .and_then(|a| a[1].to_str()).and_then(|a| a.parse::<f32>().ok()).unwrap_or(0.0);
         let all = raw.iter().any(|a| a == "--gallery-test-all");
         let select_png = raw.iter().any(|a| a == "--gallery-test-png");
-        return gallery::run_demo(root, lang, shot, scale, all, select_png);
+        let size = raw.windows(2).find(|a| a[0] == "--gallery-test-size")
+            .and_then(|a| a[1].to_str()).and_then(|s| s.split_once('x'))
+            .and_then(|(w,h)| Some([w.parse::<f32>().ok()?.clamp(500.0, 1400.0), h.parse::<f32>().ok()?.clamp(440.0, 1100.0)]))
+            .filter(|s| s.iter().all(|n| n.is_finite()));
+        return gallery::run_demo(root, lang, shot, scale, all, select_png, size);
     }
     mono_core::updater::cleanup_old_update_files();
 

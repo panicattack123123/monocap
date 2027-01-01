@@ -25,6 +25,14 @@ const CACHE_LIMIT: usize = 40;
 const QUEUE_LIMIT: usize = 8;
 const SCAN_INTERVAL: Duration = Duration::from_secs(3);
 const PROCESS_LIMIT: Duration = Duration::from_secs(7);
+const COMPACT_ROW_HEIGHT: f32 = 68.5;
+// The outer Overview scroll area can grow on small windows. Its clip rect
+// is the actual viewport, whereas available_height() may be unbounded.
+fn history_viewport_height(viewport: f32, page_top: f32, list_top: f32, reserve: f32) -> f32 {
+    let remaining = viewport - (list_top - page_top).max(0.0) - reserve;
+    if remaining.is_finite() { remaining.max(2.0 * COMPACT_ROW_HEIGHT) }
+    else { 4.0 * COMPACT_ROW_HEIGHT }
+}
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
 
@@ -563,6 +571,12 @@ impl ClipGallery {
             self.selection_initialized = false;
         }
         let th = active_tokens(ui.ctx());
+        // Measure from the Overview content origin, not current screen Y.
+        // Both page_top and list_top move together when the outer page scrolls.
+        let viewport_height = ui.clip_rect().height();
+        let page_top = ui.min_rect().top();
+        let reserve = 14.0 + if self.scan_error || self.press_missing ||
+            self.status.as_ref().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(8)) { 30.0 } else { 0.0 };
         mono_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(if self.all_clips { l.pick("ВСЕ КЛИПЫ", "ALL CLIPS") }
@@ -594,8 +608,9 @@ impl ClipGallery {
                     self.selected_row(ui, &key, l);
                     ui.add_space(6.0);
                 }
-                egui::ScrollArea::vertical().id_salt("all-saved-clips").max_height(280.0).auto_shrink([false, true])
-                    .show_rows(ui, 68.5, self.clips.len(), |ui, rows| {
+                let list_height = history_viewport_height(viewport_height, page_top, ui.next_widget_position().y, reserve);
+                egui::ScrollArea::vertical().id_salt("all-saved-clips").max_height(list_height).auto_shrink([false, true])
+                    .show_rows(ui, COMPACT_ROW_HEIGHT, self.clips.len(), |ui, rows| {
                         for i in rows {
                             let key = self.clips[i].clone();
                             self.compact_row(ui, &key, l);
@@ -607,15 +622,19 @@ impl ClipGallery {
             } else if recent.is_empty() {
                 ui.label(RichText::new(l.pick("Пока пусто — нажми хоткей или кнопку выше", "Nothing yet — press a hotkey or button above")).size(12.0).color(th.muted));
             } else {
-                for (i, item) in recent.iter().take(8).enumerate() {
-                    if i != 0 { ui.separator(); }
-                    let key = item.path.as_ref()
-                        .and_then(|path| self.clips.iter().find(|key| key.path == *path)).cloned();
-                    if let Some(key) = key {
-                        if self.selected.as_ref() == Some(&key.path) { self.selected_row(ui, &key, l); }
-                        else { self.compact_row(ui, &key, l); }
-                    } else { self.plain_recent(ui, item, l); }
-                }
+                let list_height = history_viewport_height(viewport_height, page_top, ui.next_widget_position().y, reserve);
+                egui::ScrollArea::vertical().id_salt("recent-saved-media").max_height(list_height).auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (i, item) in recent.iter().take(8).enumerate() {
+                            if i != 0 { ui.separator(); }
+                            let key = item.path.as_ref()
+                                .and_then(|path| self.clips.iter().find(|key| key.path == *path)).cloned();
+                            if let Some(key) = key {
+                                if self.selected.as_ref() == Some(&key.path) { self.selected_row(ui, &key, l); }
+                                else { self.compact_row(ui, &key, l); }
+                            } else { self.plain_recent(ui, item, l); }
+                        }
+                    });
             }
             if self.scan_error {
                 ui.label(RichText::new(l.pick("Не удалось прочитать папку. Повтори обновление.", "Could not read the folder. Refresh to retry.")).color(th.warn).size(11.0));
@@ -768,16 +787,17 @@ pub fn demo_send(root: PathBuf, clip: PathBuf) -> eframe::Result<()> {
     result.map_err(|e| eframe::Error::AppCreation(Box::new(e)))
 }
 
-pub fn run_demo(root: PathBuf, lang: Lang, screenshot: Option<PathBuf>, scale: f32, all: bool, select_png: bool) -> eframe::Result<()> {
+pub fn run_demo(root: PathBuf, lang: Lang, screenshot: Option<PathBuf>, scale: f32, all: bool, select_png: bool, size: Option<[f32; 2]>) -> eframe::Result<()> {
     let root = fixture_root(root).map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
     let dir = root.join("clips");
     // Normal manual preview follows the monitor DPI, exactly like MonoCap.
     // The explicit scale is only for reproducible off-screen screenshot QA.
     let scale = (scale.is_finite() && scale > 0.0).then(|| scale.clamp(1.0, 2.0));
     let viewport_scale = scale.unwrap_or(1.0);
+    let size = size.unwrap_or([540.0, 650.0]);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([540.0 * viewport_scale, 650.0 * viewport_scale])
+            .with_inner_size([size[0] * viewport_scale, size[1] * viewport_scale])
             .with_min_inner_size([500.0 * viewport_scale, 440.0 * viewport_scale])
             .with_title("mono.cap • history test").with_decorations(false).with_transparent(false),
         ..Default::default()
@@ -841,6 +861,7 @@ impl eframe::App for Demo {
             }
         }
         let th = active_tokens(ctx);
+        mono_core::theme::handle_frameless_resize(ctx);
         match draw_cap_header(ctx, self.lang, th, self.st.running, self.st.standby, self.st.seconds, Tab::Overview, None) {
             Some(HeaderAction::Close) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Some(HeaderAction::ToggleReplay | HeaderAction::Navigate(Tab::Settings)) => self.gallery.note(self.lang.pick("TEST: реальный захват и настройки отключены", "TEST: real capture and settings disabled")),
@@ -872,6 +893,15 @@ impl eframe::App for Demo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_height_tracks_viewport_and_is_scroll_offset_invariant() {
+        let short = history_viewport_height(600.0, 50.0, 440.0, 14.0);
+        let tall = history_viewport_height(850.0, 50.0, 440.0, 14.0);
+        assert!(tall > short + 200.0);
+        assert_eq!(tall, history_viewport_height(850.0, -150.0, 240.0, 14.0));
+        assert_eq!(history_viewport_height(400.0, 0.0, 440.0, 14.0), 2.0 * COMPACT_ROW_HEIGHT);
+        assert!(history_viewport_height(f32::INFINITY, 0.0, 0.0, 14.0).is_finite());
+    }
     #[test]
     fn duration_and_file_labels() {
         assert_eq!(duration_from_log(b"  Duration: 00:01:02.30, start: 0.0"), Some(62.3));

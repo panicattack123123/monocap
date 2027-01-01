@@ -964,6 +964,13 @@ impl Drop for ReplayEngine {
     }
 }
 
+fn privacy_exe_stem(value: &str) -> &str {
+    match value.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("exe") => stem,
+        _ => value,
+    }
+}
+
 struct PrivacyCache {
     last_checked: Instant,
     last_hwnd: isize,
@@ -996,12 +1003,7 @@ impl PrivacyCache {
             self.last_paused = false;
             return false;
         }
-        let target_stem =
-            if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".exe") {
-                &trimmed[..trimmed.len() - 4]
-            } else {
-                trimmed
-            };
+        let target_stem = privacy_exe_stem(trimmed);
 
         let hwnd = foreground_hwnd();
         if hwnd != self.last_hwnd {
@@ -1986,5 +1988,19 @@ mod tests {
         assert!(probe.contains("Stream #0:2"), "missing Games track:\n{probe}");
         assert!(probe.contains("Stream #0:3"), "missing Mic track:\n{probe}");
         let _ = fs::remove_file(&out_file);
+    }
+}
+
+
+#[cfg(test)]
+mod privacy_name_tests {
+    use super::*;
+    #[test]
+    fn privacy_names_are_safe_at_unicode_boundaries() {
+        for name in ["игра1", "😀x", "пример", "测试", "game"] {
+            assert_eq!(privacy_exe_stem(name), name);
+            assert_eq!(privacy_exe_stem(&format!("{}.EXE", name)), name);
+        }
+        assert_eq!(privacy_exe_stem("game.bin"), "game.bin");
     }
 }
